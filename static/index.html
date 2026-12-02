@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Store Sales Medallion MLOps &amp; Forecasting Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">MLOps</div>
+      <div>
+        <h1>Store Sales Medallion Pipeline</h1>
+        <p class="subtitle">Excel &rarr; Azure Blob &rarr; Cleaning &amp; EDA &rarr; Cosmos DB (Bronze/Silver/Gold) &rarr; XGBoost (70/20/10)</p>
+      </div>
+    </div>
+    <div class="status-group">
+      <span id="badge-blob" class="pill pill-warn">Blob: checking...</span>
+      <span id="badge-cosmos" class="pill pill-warn">Cosmos DB: checking...</span>
+      <a id="cosmos-ui-link" href="http://localhost:1234" target="_blank" class="btn btn-outline">Open Cosmos DB UI (:1234)</a>
+      <a href="/docs" target="_blank" class="btn btn-outline">FastAPI Docs</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Upload & Execution Section -->
+    <section class="card upload-card">
+      <div class="upload-grid">
+        <div>
+          <h2>1. Ingest Raw Excel from Device &rarr; Azure Blob Storage</h2>
+          <p class="muted">Upload <code>.xlsx</code>, <code>.xls</code>, or <code>.csv</code> sheets. Raw files land in Azurite Blob Storage, undergo intensive cleaning &amp; EDA, then populate Bronze, Silver &amp; Gold in Cosmos DB.</p>
+          <div id="dropzone" class="dropzone">
+            <input id="file-input" type="file" multiple accept=".xlsx,.xlsm,.xls,.csv" />
+            <p><strong>Drop Excel files here</strong> or <label for="file-input" class="link-label">browse device</label></p>
+            <span id="selected-files-label" class="muted">No files selected</span>
+          </div>
+          <div class="actions-row">
+            <button id="btn-upload-run" class="btn btn-primary" disabled>Upload to Blob &amp; Run Pipeline</button>
+            <button id="btn-run-raw" class="btn btn-secondary">Run Sample Raw Excel</button>
+            <button id="btn-run-dirty" class="btn btn-secondary">Run Dirty Demo Excel</button>
+            <span id="run-status" class="status-text"></span>
+          </div>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi">
+            <span class="kpi-label">Raw &rarr; Clean Rows</span>
+            <strong id="kpi-clean-rows">—</strong>
+            <small id="kpi-retention" class="muted">Retention: —</small>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Removed Rows</span>
+            <strong id="kpi-removed-rows" class="text-amber">—</strong>
+            <small class="muted">Duplicates / Invalid / Dead</small>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Cosmos Medallion Docs</span>
+            <strong id="kpi-cosmos-counts">—</strong>
+            <small class="muted">Bronze / Silver / Gold</small>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">XGBoost Test (10%)</span>
+            <strong id="kpi-test-r2" class="text-green">—</strong>
+            <small id="kpi-test-rmse" class="muted">RMSE / RMSLE: —</small>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="tab-forecast">Forecasting</button>
+      <button class="tab" data-tab="tab-insights">Submission Testing &amp; Business Insights</button>
+      <button class="tab" data-tab="tab-metrics">XGBoost 70/20/10 Metrics</button>
+      <button class="tab" data-tab="tab-eda">Intensive EDA &amp; Correlations</button>
+      <button class="tab" data-tab="tab-cleaning">Removed Data Report</button>
+      <button class="tab" data-tab="tab-cosmos">Cosmos DB &amp; Blob Explorer</button>
+    </nav>
+
+    <!-- TAB 1: Forecasting -->
+    <section id="tab-forecast" class="tab-panel active">
+      <div class="card">
+        <div class="panel-header">
+          <div>
+            <h2>Sales Forecasting (Actual vs Predicted + 14-Day Horizon)</h2>
+            <p class="muted">Filter by Store or Product Family across Train (70%), Validation (20%), Test (10%), and Future Forecast.</p>
+          </div>
+          <div class="filters-row">
+            <select id="filter-store"><option value="">All Stores</option></select>
+            <select id="filter-family"><option value="">All Families</option></select>
+            <button id="btn-apply-forecast" class="btn btn-primary">Apply Filter</button>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart-forecast"></canvas>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <h3>Top Product Families Forecast</h3>
+          <div class="table-wrap">
+            <table id="table-family-forecast">
+              <thead>
+                <tr><th>Family</th><th>Test Actual</th><th>Test Predicted</th><th>14d Forecast</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>On-Demand XGBoost Prediction</h3>
+          <form id="predict-form" class="predict-form">
+            <label>Date <input type="date" name="date" value="2017-08-20" required /></label>
+            <label>Store # <input type="number" name="store_nbr" value="1" min="1" required /></label>
+            <label>Family <input type="text" name="family" value="GROCERY I" required /></label>
+            <label>On Promotion <input type="number" name="onpromotion" value="12" min="0" /></label>
+            <label>Oil Price ($) <input type="number" name="dcoilwtico" value="48.5" step="0.1" /></label>
+            <label>Transactions <input type="number" name="transactions" value="1850" min="0" /></label>
+            <label>Holiday
+              <select name="is_holiday"><option value="0">No</option><option value="1">Yes</option></select>
+            </label>
+            <button type="submit" class="btn btn-primary">Predict Sales</button>
+          </form>
+          <div id="predict-result" class="predict-result muted">Submit inputs to invoke <code>POST /api/forecast/predict</code>.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: Submission Testing & Business Insights -->
+    <section id="tab-insights" class="tab-panel">
+      <div class="card">
+        <div class="panel-header">
+          <div>
+            <h2>Score <code>sample_submission.csv</code> &amp; Executive Business Insights</h2>
+            <p class="muted">Predict sales across <code>sample_submission.csv</code> (+ <code>test.csv</code>), compute testing accuracy, and extract actionable retail insights.</p>
+          </div>
+          <div class="filters-row">
+            <input id="sub-file-input" type="file" accept=".csv" title="Optional: upload custom sample_submission.csv" />
+            <button id="btn-score-uploaded-sub" class="btn btn-secondary">Score Uploaded CSV</button>
+            <button id="btn-score-default-sub" class="btn btn-primary">Score sample_submission.csv (28,512 rows)</button>
+            <a href="/api/submission/download" class="btn btn-outline">Download predicted_submission.csv</a>
+          </div>
+        </div>
+        <div id="sub-accuracy-banner" class="predict-result muted">Loading submission evaluation...</div>
+      </div>
+
+      <div class="four-col" id="insights-kpi-row"></div>
+
+      <div class="two-col">
+        <div class="card">
+          <h3>Actionable Business Recommendations</h3>
+          <div id="insights-recommendations" class="recs-list"></div>
+        </div>
+        <div class="card">
+          <h3>Predicted Daily Revenue/Unit Volume (Test Window)</h3>
+          <div class="chart-wrap-sm"><canvas id="chart-sub-daily"></canvas></div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <h3>Top Forecasted Product Families &amp; Historical Lift</h3>
+          <div class="table-wrap">
+            <table id="table-insights-families">
+              <thead><tr><th>Family</th><th>Predicted Sales</th><th>Share %</th><th>Lift vs Hist %</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Top Performing Stores &amp; Cities (Pareto)</h3>
+          <div class="table-wrap">
+            <table id="table-insights-stores">
+              <thead><tr><th>Store</th><th>City</th><th>Type</th><th>Predicted Sales</th><th>Share %</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Sample Scored <code>sample_submission.csv</code> Predictions (First 25 IDs)</h3>
+        <div class="table-wrap">
+          <table id="table-sub-samples">
+            <thead><tr><th>ID</th><th>Date</th><th>Store #</th><th>Family</th><th>On Promotion</th><th>Predicted Sales</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: XGBoost 70/20/10 Metrics -->
+    <section id="tab-metrics" class="tab-panel">
+      <div class="three-col" id="split-cards"></div>
+      <div class="two-col">
+        <div class="card">
+          <h3>XGBoost Feature Importance</h3>
+          <div class="chart-wrap-sm"><canvas id="chart-fi"></canvas></div>
+        </div>
+        <div class="card">
+          <h3>Silver Layer Engineered Feature Correlations</h3>
+          <div class="table-wrap">
+            <table id="table-silver-corr">
+              <thead><tr><th>Feature</th><th>Pearson r</th><th>|r|</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: EDA & Correlations -->
+    <section id="tab-eda" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <h3>Feature Correlations with Sales (Before Cosmos DB)</h3>
+          <div class="chart-wrap-sm"><canvas id="chart-corr"></canvas></div>
+        </div>
+        <div class="card">
+          <h3>Monthly Sales Trend</h3>
+          <div class="chart-wrap-sm"><canvas id="chart-monthly"></canvas></div>
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="card">
+          <h3>Day-of-Week Seasonality</h3>
+          <div class="chart-wrap-sm"><canvas id="chart-dow"></canvas></div>
+        </div>
+        <div class="card">
+          <h3>Pearson Correlation Matrix (Top Features)</h3>
+          <div id="corr-matrix-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Removed Data Report -->
+    <section id="tab-cleaning" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <div class="panel-header">
+            <h3>Removed Data Breakdown</h3>
+            <a href="/api/reports/removed-data/csv" class="btn btn-outline">Download CSV Report</a>
+          </div>
+          <div class="chart-wrap-sm"><canvas id="chart-removed"></canvas></div>
+        </div>
+        <div class="card">
+          <h3>Cleaning &amp; Auxiliary Audit</h3>
+          <div id="cleaning-stats-box" class="json-box"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Sample Removed Records (Duplicates / Missing / Invalid / Inactive)</h3>
+        <div class="table-wrap">
+          <table id="table-removed-samples">
+            <thead><tr><th>Date</th><th>Store</th><th>Family</th><th>Sales</th><th>Removal Reason</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: Cosmos DB & Blob Explorer -->
+    <section id="tab-cosmos" class="tab-panel">
+      <div class="card">
+        <div class="panel-header">
+          <div>
+            <h3>Azure Cosmos DB Medallion Inspector</h3>
+            <p class="muted">Live query against local Cosmos DB Emulator (<code>mlops_store_sales</code>). Also browse visually at <a href="http://localhost:1234" target="_blank">localhost:1234</a>.</p>
+          </div>
+          <div class="filters-row">
+            <select id="cosmos-layer-select">
+              <option value="bronze_layer">bronze_layer</option>
+              <option value="silver_layer">silver_layer</option>
+              <option value="gold_layer">gold_layer</option>
+            </select>
+            <button id="btn-query-cosmos" class="btn btn-primary">Query Cosmos DB</button>
+          </div>
+        </div>
+        <div id="cosmos-layer-summary" class="three-col"></div>
+        <pre id="cosmos-docs-pre" class="json-box"></pre>
+      </div>
+      <div class="card">
+        <h3>Azure Blob Storage (Azurite) Objects</h3>
+        <div class="table-wrap">
+          <table id="table-blobs">
+            <thead><tr><th>Container</th><th>Blob Name</th><th>Size (bytes)</th><th>Last Modified</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,510 @@
+"""FastAPI service for Store Sales Medallion MLOps Pipeline and Forecasting Dashboard."""
+
+from __future__ import annotations
+
+import json
+import pickle
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from src.azure_clients import BlobStorageManager, CosmosMedallionClient
+from src.config import (
+    ARTIFACTS_DIR,
+    SAMPLE_EXCEL_DIR,
+    STATIC_DIR,
+    UPLOADS_DIR,
+    get_config,
+)
+from src.pipeline import run_mlops_pipeline_from_files, run_mlops_pipeline_from_paths
+from src.submission_scorer import score_sample_submission
+
+cfg = get_config()
+_cosmos_singleton: CosmosMedallionClient | None = None
+_blob_singleton: BlobStorageManager | None = None
+
+
+def _get_cosmos() -> CosmosMedallionClient:
+    global _cosmos_singleton
+    if _cosmos_singleton is None:
+        _cosmos_singleton = CosmosMedallionClient(cfg)
+    return _cosmos_singleton
+
+
+def _get_blob() -> BlobStorageManager:
+    global _blob_singleton
+    if _blob_singleton is None:
+        _blob_singleton = BlobStorageManager(cfg)
+    return _blob_singleton
+
+app = FastAPI(
+    title="Store Sales Medallion MLOps API",
+    description=(
+        "End-to-end local MLOps Pipeline: Raw Excel -> Azure Blob Storage (Azurite) -> "
+        "Intensive Cleaning & EDA -> Bronze/Silver/Gold (Azure Cosmos DB) -> XGBoost (70/20/10) -> Forecast"
+    ),
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class PredictRequest(BaseModel):
+    date: str = Field(..., example="2017-08-20")
+    store_nbr: int = Field(..., ge=1, example=1)
+    family: str = Field(..., example="GROCERY I")
+    onpromotion: int = Field(0, ge=0)
+    dcoilwtico: float = Field(48.5, ge=0.0)
+    transactions: float = Field(1800.0, ge=0.0)
+    is_holiday: int = Field(0, ge=0, le=1)
+
+
+def _get_gold_doc(doc_type: str) -> dict[str, Any]:
+    try:
+        cosmos = _get_cosmos()
+        items = cosmos.query_layer(
+            cfg.gold_container,
+            f"SELECT * FROM c WHERE c.docType = '{doc_type}'",
+            limit=1,
+        )
+        if items:
+            return items[0]
+    except Exception:
+        pass
+
+    # Fallback to local artifact cache if Cosmos hasn't been populated yet
+    summary_path = ARTIFACTS_DIR / "latest_pipeline_run.json"
+    if summary_path.exists():
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+        mapping = {
+            "removed_data_report": data.get("cleaning_report"),
+            "eda_summary": data.get("eda_summary"),
+            "model_metrics": data.get("training_output"),
+            "feature_importance": data.get("training_output"),
+            "forecast_summary": data.get("training_output"),
+        }
+        if doc_type in mapping and mapping[doc_type]:
+            return mapping[doc_type]
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"No '{doc_type}' found yet. Upload an Excel sheet or run the pipeline first.",
+    )
+
+
+@app.get("/", include_in_schema=False)
+def dashboard_home():
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        return JSONResponse({"message": "Dashboard UI not found. API docs at /docs"})
+    return FileResponse(index_path)
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, Any]:
+    blob_ok = False
+    cosmos_ok = False
+    blob_containers: list[str] = []
+    cosmos_layers: dict[str, int] = {}
+
+    try:
+        blob = _get_blob()
+        blob.ensure_containers()
+        blob_ok = True
+        blob_containers = [
+            cfg.raw_blob_container,
+            cfg.bronze_blob_container,
+            cfg.silver_blob_container,
+            cfg.reports_blob_container,
+            cfg.models_blob_container,
+        ]
+    except Exception as exc:
+        blob_containers = [str(exc)]
+
+    try:
+        cosmos = _get_cosmos()
+        cosmos.ensure_schema()
+        cosmos_ok = True
+        cosmos_layers = {
+            cfg.bronze_container: cosmos.count_layer(cfg.bronze_container),
+            cfg.silver_container: cosmos.count_layer(cfg.silver_container),
+            cfg.gold_container: cosmos.count_layer(cfg.gold_container),
+        }
+    except Exception as exc:
+        cosmos_layers = {"error": 0}
+        _ = exc
+
+    return {
+        "status": "healthy" if (blob_ok and cosmos_ok) else "degraded",
+        "azurite_blob": {"connected": blob_ok, "containers": blob_containers},
+        "cosmos_db": {
+            "connected": cosmos_ok,
+            "endpoint": cfg.cosmos_endpoint,
+            "database": cfg.cosmos_database,
+            "ui_url": cfg.cosmos_ui_url,
+            "layer_counts": cosmos_layers,
+        },
+        "pipeline_ready": (ARTIFACTS_DIR / "xgb_model.pkl").exists(),
+    }
+
+
+@app.post("/api/upload")
+async def upload_excel_and_run(
+    files: list[UploadFile] = File(...),
+    auto_run: bool = Form(True),
+) -> dict[str, Any]:
+    """Upload raw Excel (.xlsx/.xls) or CSV sheets from device to Azure Blob Storage and run pipeline."""
+    if not files:
+        raise HTTPException(status_code=400, detail="No files provided.")
+
+    file_items: list[tuple[str, bytes]] = []
+    saved_paths: list[str] = []
+    for f in files:
+        filename = Path(f.filename or "upload.xlsx").name
+        ext = Path(filename).suffix.lower()
+        if ext not in (".xlsx", ".xlsm", ".xls", ".csv"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file '{filename}'. Please upload .xlsx, .xls, or .csv.",
+            )
+        content = await f.read()
+        if not content:
+            raise HTTPException(status_code=400, detail=f"Uploaded file '{filename}' is empty.")
+        dest = UPLOADS_DIR / filename
+        dest.write_bytes(content)
+        saved_paths.append(str(dest))
+        file_items.append((filename, content))
+
+    if not auto_run:
+        blob = BlobStorageManager(cfg)
+        from src.ingestion import upload_files_to_blob
+        from datetime import datetime, timezone
+
+        run_id = datetime.now(timezone.utc).strftime("upload_%Y%m%d_%H%M%S")
+        uploaded = upload_files_to_blob(file_items, blob, run_id, cfg)
+        return {"status": "uploaded_to_blob", "run_id": run_id, "blobs": uploaded}
+
+    try:
+        result = run_mlops_pipeline_from_files(file_items, config=cfg, use_reference_fallback=True)
+        return {
+            "status": result["status"],
+            "run_id": result["run_id"],
+            "duration_seconds": result["duration_seconds"],
+            "source_blob_paths": result["source_blob_paths"],
+            "cleaning_summary": {
+                "raw_rows": result["cleaning_report"]["raw_rows"],
+                "cleaned_rows": result["cleaning_report"]["cleaned_rows"],
+                "total_removed_rows": result["cleaning_report"]["total_removed_rows"],
+                "retention_pct": result["cleaning_report"]["retention_pct"],
+            },
+            "bronze_docs": result["bronze_stats"]["cosmos_docs_written"],
+            "silver_docs": result["silver_stats"]["cosmos_docs_written"],
+            "gold_docs": result["gold_stats"]["cosmos_docs_written"],
+            "metrics": result["training_output"]["metrics"],
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Pipeline failed: {exc}") from exc
+
+
+@app.post("/api/pipeline/run-sample")
+def run_sample_pipeline(dataset: str = Query("raw", pattern="^(raw|dirty)$")) -> dict[str, Any]:
+    """Run the full MLOps pipeline on pre-packaged sample Excel workbooks."""
+    filename = "store_sales_raw.xlsx" if dataset == "raw" else "store_sales_dirty_demo.xlsx"
+    target = SAMPLE_EXCEL_DIR / filename
+    if not target.exists():
+        raise HTTPException(status_code=404, detail=f"Sample Excel file not found: {target}")
+    result = run_mlops_pipeline_from_paths([target], config=cfg, use_reference_fallback=True)
+    return {
+        "status": result["status"],
+        "run_id": result["run_id"],
+        "dataset": filename,
+        "duration_seconds": result["duration_seconds"],
+        "cleaning_report": result["cleaning_report"],
+        "metrics": result["training_output"]["metrics"],
+        "bronze_docs": result["bronze_stats"]["cosmos_docs_written"],
+        "silver_docs": result["silver_stats"]["cosmos_docs_written"],
+        "gold_docs": result["gold_stats"]["cosmos_docs_written"],
+    }
+
+
+@app.get("/api/blob/files")
+def list_blob_files(container: str | None = None) -> dict[str, Any]:
+    blob = _get_blob()
+    files = blob.list_blobs(container_name=container)
+    return {"count": len(files), "files": files}
+
+
+@app.get("/api/reports/removed-data")
+def get_removed_data_report() -> dict[str, Any]:
+    return _get_gold_doc("removed_data_report")
+
+
+@app.get("/api/reports/removed-data/csv")
+def download_removed_data_csv():
+    csv_path = ARTIFACTS_DIR / "removed_data_report.csv"
+    if not csv_path.exists():
+        raise HTTPException(status_code=404, detail="Removed data CSV report not generated yet.")
+    return FileResponse(csv_path, media_type="text/csv", filename="removed_data_report.csv")
+
+
+@app.get("/api/eda/summary")
+def get_eda_summary() -> dict[str, Any]:
+    return _get_gold_doc("eda_summary")
+
+
+@app.get("/api/cosmos/layers")
+def get_cosmos_layers_overview() -> dict[str, Any]:
+    cosmos = _get_cosmos()
+    return cosmos.get_layer_overview()
+
+
+@app.get("/api/cosmos/{layer}")
+def query_cosmos_layer(
+    layer: str,
+    limit: int = Query(50, ge=1, le=500),
+    family: str | None = None,
+    doc_type: str | None = None,
+) -> dict[str, Any]:
+    valid = {cfg.bronze_container, cfg.silver_container, cfg.gold_container}
+    if layer not in valid:
+        raise HTTPException(status_code=400, detail=f"Invalid layer '{layer}'. Must be one of {sorted(valid)}.")
+
+    cosmos = _get_cosmos()
+    clauses = []
+    if family:
+        safe_fam = family.replace("'", "''")
+        clauses.append(f"c.family = '{safe_fam}'")
+    if doc_type:
+        safe_dt = doc_type.replace("'", "''")
+        clauses.append(f"c.docType = '{safe_dt}'")
+
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"SELECT * FROM c{where}"
+    items = cosmos.query_layer(layer, sql, limit=limit)
+    total = cosmos.count_layer(layer)
+    return {
+        "database": cfg.cosmos_database,
+        "container": layer,
+        "total_documents": total,
+        "returned": len(items),
+        "cosmos_ui_url": cfg.cosmos_ui_url,
+        "documents": items,
+    }
+
+
+@app.get("/api/model/metrics")
+def get_model_metrics() -> dict[str, Any]:
+    metrics_doc = _get_gold_doc("model_metrics")
+    fi_doc = _get_gold_doc("feature_importance")
+    return {
+        "model_name": metrics_doc.get("model_name", "XGBRegressor"),
+        "split_strategy": metrics_doc.get("split_strategy", "Chronological 70/20/10"),
+        "splits": metrics_doc.get("splits", {}),
+        "metrics": metrics_doc.get("metrics", {}),
+        "hyperparameters": metrics_doc.get("hyperparameters", {}),
+        "feature_importance": fi_doc.get("feature_importance", []),
+        "silver_correlations": fi_doc.get("silver_correlations", []),
+    }
+
+
+@app.get("/api/forecast/filters")
+def get_forecast_filters() -> dict[str, Any]:
+    eval_path = ARTIFACTS_DIR / "eval_predictions.csv"
+    if not eval_path.exists():
+        return {"stores": [], "families": []}
+    df = pd.read_csv(eval_path, usecols=["store_nbr", "family"])
+    stores = sorted([int(s) for s in df["store_nbr"].unique()])
+    families = sorted([str(f) for f in df["family"].unique()])
+    return {"stores": stores, "families": families}
+
+
+@app.get("/api/forecast")
+def get_forecast(
+    store_nbr: int | None = None,
+    family: str | None = None,
+    days_history: int = Query(120, ge=14, le=500),
+) -> dict[str, Any]:
+    eval_path = ARTIFACTS_DIR / "eval_predictions.csv"
+    future_path = ARTIFACTS_DIR / "future_forecast.csv"
+    if not eval_path.exists() or not future_path.exists():
+        # Fall back to Gold summary in Cosmos DB
+        gold_fc = _get_gold_doc("forecast_summary")
+        return {
+            "store_nbr": store_nbr,
+            "family": family,
+            "historical": gold_fc.get("daily_actual_vs_predicted", []),
+            "future": gold_fc.get("daily_future_forecast", []),
+            "family_summary": gold_fc.get("family_forecast_summary", []),
+        }
+
+    ev = pd.read_csv(eval_path)
+    fut = pd.read_csv(future_path)
+
+    if store_nbr is not None:
+        ev = ev[ev["store_nbr"] == store_nbr]
+        fut = fut[fut["store_nbr"] == store_nbr]
+    if family:
+        fam_u = family.strip().upper()
+        ev = ev[ev["family"] == fam_u]
+        fut = fut[fut["family"] == fam_u]
+
+    daily_hist = (
+        ev.groupby(["date", "split"], as_index=False)
+        .agg(actual_sales=("sales", "sum"), predicted_sales=("predicted_sales", "sum"))
+        .sort_values("date")
+        .tail(days_history)
+        .round(2)
+    )
+    daily_fut = (
+        fut.groupby("date", as_index=False)
+        .agg(predicted_sales=("predicted_sales", "sum"))
+        .sort_values("date")
+        .round(2)
+    )
+
+    fam_test = (
+        ev[ev["split"] == "test"]
+        .groupby("family", as_index=False)
+        .agg(test_actual_sales=("sales", "sum"), test_predicted_sales=("predicted_sales", "sum"))
+    )
+    fam_fut = (
+        fut.groupby("family", as_index=False)
+        .agg(future_forecast_sales=("predicted_sales", "sum"))
+    )
+    fam_sum = fam_test.merge(fam_fut, on="family", how="outer").fillna(0.0).round(2)
+    fam_sum = fam_sum.sort_values("future_forecast_sales", ascending=False)
+
+    return {
+        "store_nbr": store_nbr,
+        "family": family,
+        "historical": daily_hist.to_dict(orient="records"),
+        "future": daily_fut.to_dict(orient="records"),
+        "family_summary": fam_sum.head(20).to_dict(orient="records"),
+    }
+
+
+@app.post("/api/forecast/predict")
+def predict_single(req: PredictRequest) -> dict[str, Any]:
+    """On-demand XGBoost sales prediction using latest Silver series state + request inputs."""
+    model_path = ARTIFACTS_DIR / "xgb_model.pkl"
+    silver_path = ARTIFACTS_DIR / "silver_aggregated.csv"
+    if not model_path.exists() or not silver_path.exists():
+        raise HTTPException(status_code=404, detail="Trained XGBoost model not found. Run pipeline first.")
+
+    with open(model_path, "rb") as f:
+        bundle = pickle.load(f)
+    model = bundle["model"]
+    feature_names: list[str] = bundle["feature_names"]
+    state_enc_map = bundle.get("category_maps", {}).get("state_enc", {})
+
+    silver_df = pd.read_csv(silver_path)
+    fam_u = req.family.strip().upper()
+    sub = silver_df[(silver_df["store_nbr"] == req.store_nbr) & (silver_df["family"] == fam_u)].sort_values("date")
+    if sub.empty:
+        # Fallback to family average if specific (store, family) wasn't active
+        sub = silver_df[silver_df["family"] == fam_u].sort_values("date")
+    if sub.empty:
+        sub = silver_df.sort_values("date")
+
+    last_row = sub.iloc[-1].to_dict()
+    dt = pd.to_datetime(req.date)
+
+    row_features: dict[str, float] = {
+        "onpromotion": float(req.onpromotion),
+        "transactions": float(req.transactions),
+        "dcoilwtico": float(req.dcoilwtico),
+        "store_nbr": float(req.store_nbr),
+        "cluster": float(last_row.get("cluster", 1)),
+        "day_of_week": float(dt.dayofweek),
+        "day_of_month": float(dt.day),
+        "month": float(dt.month),
+        "quarter": float(dt.quarter),
+        "year": float(dt.year),
+        "is_weekend": float(1 if dt.dayofweek >= 5 else 0),
+        "is_holiday": float(req.is_holiday),
+        "is_payday": float(1 if (dt.day == 15 or dt.is_month_end) else 0),
+        "store_type_enc": float(last_row.get("store_type_enc", 0)),
+        "family_enc": float(last_row.get("family_enc", 0)),
+        "city_enc": float(last_row.get("city_enc", 0)),
+        "state_enc": float(last_row.get("state_enc", state_enc_map.get(str(last_row.get("state", "")), 0))),
+        "is_national_holiday": float(req.is_holiday),
+        "is_regional_holiday": 0.0,
+        "is_local_holiday": 0.0,
+        "sales_lag_1": float(last_row.get("sales", 0.0)),
+        "sales_lag_7": float(sub["sales"].tail(7).iloc[0] if len(sub) >= 7 else last_row.get("sales_lag_7", 0.0)),
+        "sales_lag_14": float(sub["sales"].tail(14).iloc[0] if len(sub) >= 14 else last_row.get("sales_lag_14", 0.0)),
+        "sales_lag_28": float(sub["sales"].tail(28).iloc[0] if len(sub) >= 28 else last_row.get("sales_lag_28", 0.0)),
+        "rolling_mean_7": float(sub["sales"].tail(7).mean()),
+        "rolling_mean_14": float(sub["sales"].tail(14).mean()),
+        "rolling_std_7": float(sub["sales"].tail(7).std(ddof=1)) if len(sub.tail(7)) > 1 else 0.0,
+        "promo_rolling_7": float(sub["onpromotion"].tail(7).mean()),
+        "series_expanding_mean": float(sub["sales"].mean()),
+    }
+
+    X_pred = pd.DataFrame([[row_features.get(fn, 0.0) for fn in feature_names]], columns=feature_names)
+    pred_sales = float(np.clip(np.expm1(model.predict(X_pred))[0], 0.0, None))
+
+    return {
+        "date": dt.strftime("%Y-%m-%d"),
+        "store_nbr": req.store_nbr,
+        "family": fam_u,
+        "predicted_sales": round(pred_sales, 2),
+        "model_run_id": bundle.get("run_id"),
+    }
+
+
+@app.post("/api/submission/evaluate")
+async def evaluate_sample_submission(
+    submission_file: UploadFile | None = File(None),
+    test_file: UploadFile | None = File(None),
+) -> dict[str, Any]:
+    """
+    Score sample_submission.csv (+ test.csv) with trained XGBoost model,
+    compute testing accuracy, and generate executive & operational business insights.
+    """
+    try:
+        sub_bytes = await submission_file.read() if submission_file is not None else None
+        tst_bytes = await test_file.read() if test_file is not None else None
+        return score_sample_submission(submission_bytes=sub_bytes, test_bytes=tst_bytes, config=cfg)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Submission scoring failed: {exc}") from exc
+
+
+@app.get("/api/submission/latest")
+def get_latest_submission_evaluation() -> dict[str, Any]:
+    path = ARTIFACTS_DIR / "latest_submission_evaluation.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return score_sample_submission(config=cfg)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/submission/download")
+def download_predicted_submission():
+    pred_path = ARTIFACTS_DIR / "predicted_submission.csv"
+    if not pred_path.exists():
+        raise HTTPException(status_code=404, detail="predicted_submission.csv not generated yet.")
+    return FileResponse(pred_path, media_type="text/csv", filename="predicted_submission.csv")

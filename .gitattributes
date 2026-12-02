@@ -1,0 +1,27 @@
+* text=auto
+
+# Normalize source and documentation line endings across Windows/Linux/macOS.
+*.py text eol=lf
+*.pyi text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=crlf
+
+# Treat generated/model and workbook formats as binary.
+*.csv text eol=lf
+*.xlsx binary
+*.xls binary
+*.pkl binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.zip binary

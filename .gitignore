@@ -1,0 +1,34 @@
+# CSV inputs and outputs are local data, not repository source.
+*.csv
+
+# Runtime uploads, reports, models, and cached pipeline results.
+/data/uploads/
+/data/artifacts/
+/data/sample_excel/
+/store-sales-time-series-forecasting/
+
+# Python, test, and coverage caches.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+
+# OS and editor metadata / temporary files.
+.DS_Store
+Thumbs.db
+Desktop.ini
+.~lock.*#
+*.swp
+*.swo
+*.tmp
+*~
+
+# Local environments, secrets, and logs.
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.log
