@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
 from typing import Any
 
@@ -453,8 +454,12 @@ def train_xgboost_pipeline(
         "preprocessing": {"pca_enabled": use_pca, "pca_components": hyperparams["pca_components"]},
     }
     model_path = ARTIFACTS_DIR / "xgb_model.pkl"
-    with open(model_path, "wb") as f:
+    temporary_model_path = model_path.with_suffix(".pkl.tmp")
+    with open(temporary_model_path, "wb") as f:
         pickle.dump(model_bundle, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary_model_path, model_path)
 
     eval_path = ARTIFACTS_DIR / "eval_predictions.csv"
     all_eval.to_csv(eval_path, index=False)

@@ -95,6 +95,13 @@ def upload_files_to_blob(
         )
         uploaded.append(blob_name)
         logger.info("Uploaded raw file to Blob Storage: %s/%s", cfg.raw_blob_container, blob_name)
+    # Workers only claim a run after this marker exists, preventing them from
+    # reading a partially uploaded multi-file dataset.
+    blob_manager.upload_json(
+        cfg.raw_blob_container,
+        f"{run_id}/_READY.json",
+        {"run_id": run_id, "files": uploaded},
+    )
     return uploaded
 
 

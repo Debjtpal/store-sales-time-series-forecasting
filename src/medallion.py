@@ -88,10 +88,13 @@ def publish_bronze_layer(
             keep_cols.append(c)
     bronze_df = df[keep_cols].copy()
 
-    # Persist full cleaned Bronze dataset to Blob Storage
-    bronze_csv_bytes = bronze_df.to_csv(index=False).encode("utf-8")
+    # Silver needs the enriched source fields (transactions, holiday scope,
+    # encodings, etc.), so retain the complete enriched frame in Blob Bronze.
+    # Cosmos remains a compact, correlation-screened browsing layer.
+    bronze_blob_df = eda.enriched_df.copy()
+    bronze_csv_bytes = bronze_blob_df.to_csv(index=False).encode("utf-8")
     blob.upload_bytes(cfg.bronze_blob_container, f"{eda.summary['run_id']}/bronze_clean.csv", bronze_csv_bytes)
-    bronze_df.to_csv(ARTIFACTS_DIR / "bronze_clean.csv", index=False)
+    bronze_blob_df.to_csv(ARTIFACTS_DIR / "bronze_clean.csv", index=False)
 
     # Curate representative clean docs for Cosmos DB bronze_layer
     curated = _curate_representative_subset(bronze_df, cfg.cosmos_bronze_max_docs)
@@ -116,6 +119,7 @@ def publish_bronze_layer(
         "layer": "bronze_manifest",
         "run_id": eda.summary["run_id"],
         "total_clean_rows": int(len(bronze_df)),
+        "bronze_blob_rows": int(len(bronze_blob_df)),
         "cosmos_docs_stored": len(docs),
         "retained_columns": keep_cols,
         "dropped_columns": [d["feature"] for d in eda.dropped_features],

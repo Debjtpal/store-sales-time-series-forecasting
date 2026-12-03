@@ -73,7 +73,6 @@ btnUploadRun.addEventListener("click", async () => {
   try {
     const fd = new FormData();
     selectedFiles.forEach((f) => fd.append("files", f));
-    fd.append("auto_run", "true");
     const res = await fetch("/api/upload", { method: "POST", body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Upload failed");

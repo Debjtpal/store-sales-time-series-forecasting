@@ -1,4 +1,55 @@
 services:
+  bronze-worker:
+    build: .
+    container_name: mlops-bronze-worker
+    command: ["python", "scripts/worker.py"]
+    environment: &app-env
+      WORKER_STAGE: bronze
+      POLL_SECONDS: 15
+      AZURE_BLOB_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+      COSMOS_ENDPOINT: http://cosmos-emulator:8081
+      COSMOS_KEY: C2y6yDjf5/R+obN8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+      COSMOS_UI_URL: http://localhost:1234
+    volumes:
+      - worker_artifacts:/app/data/artifacts
+    depends_on:
+      - azurite
+      - cosmos-emulator
+    restart: unless-stopped
+
+  silver-worker:
+    build: .
+    container_name: mlops-silver-worker
+    command: ["python", "scripts/worker.py"]
+    environment:
+      <<: *app-env
+      WORKER_STAGE: silver
+    volumes:
+      - worker_artifacts:/app/data/artifacts
+    depends_on:
+      - azurite
+      - cosmos-emulator
+      - bronze-worker
+    restart: unless-stopped
+
+  api:
+    build: .
+    container_name: mlops-api
+    environment:
+      AZURE_BLOB_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+      COSMOS_ENDPOINT: http://cosmos-emulator:8081
+      COSMOS_KEY: C2y6yDjf5/R+obN8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+      COSMOS_UI_URL: http://localhost:1234
+    ports:
+      - "8000:8000"
+    volumes:
+      - worker_artifacts:/app/data/artifacts
+      - api_uploads:/app/data/uploads
+    depends_on:
+      - azurite
+      - cosmos-emulator
+    restart: unless-stopped
+
   azurite:
     image: mcr.microsoft.com/azure-storage/azurite:latest
     container_name: mlops-azurite
@@ -23,3 +74,5 @@ services:
 
 volumes:
   azurite_data:
+  worker_artifacts:
+  api_uploads:

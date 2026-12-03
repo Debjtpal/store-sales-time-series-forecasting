@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import pickle
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,7 +24,6 @@ from src.config import (
     UPLOADS_DIR,
     get_config,
 )
-from src.pipeline import run_mlops_pipeline_from_files, run_mlops_pipeline_from_paths
 from src.submission_scorer import score_sample_submission
 
 cfg = get_config()
@@ -166,9 +166,8 @@ def health_check() -> dict[str, Any]:
 @app.post("/api/upload")
 async def upload_excel_and_run(
     files: list[UploadFile] = File(...),
-    auto_run: bool = Form(True),
 ) -> dict[str, Any]:
-    """Upload raw Excel (.xlsx/.xls) or CSV sheets from device to Azure Blob Storage and run pipeline."""
+    """Queue raw Excel/CSV files for the independent pipeline workers."""
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
 
@@ -190,58 +189,26 @@ async def upload_excel_and_run(
         saved_paths.append(str(dest))
         file_items.append((filename, content))
 
-    if not auto_run:
-        blob = BlobStorageManager(cfg)
-        from src.ingestion import upload_files_to_blob
-        from datetime import datetime, timezone
+    from src.ingestion import upload_files_to_blob
 
-        run_id = datetime.now(timezone.utc).strftime("upload_%Y%m%d_%H%M%S")
-        uploaded = upload_files_to_blob(file_items, blob, run_id, cfg)
-        return {"status": "uploaded_to_blob", "run_id": run_id, "blobs": uploaded}
-
-    try:
-        result = run_mlops_pipeline_from_files(file_items, config=cfg, use_reference_fallback=True)
-        return {
-            "status": result["status"],
-            "run_id": result["run_id"],
-            "duration_seconds": result["duration_seconds"],
-            "source_blob_paths": result["source_blob_paths"],
-            "cleaning_summary": {
-                "raw_rows": result["cleaning_report"]["raw_rows"],
-                "cleaned_rows": result["cleaning_report"]["cleaned_rows"],
-                "total_removed_rows": result["cleaning_report"]["total_removed_rows"],
-                "retention_pct": result["cleaning_report"]["retention_pct"],
-            },
-            "bronze_docs": result["bronze_stats"]["cosmos_docs_written"],
-            "silver_docs": result["silver_stats"]["cosmos_docs_written"],
-            "gold_docs": result["gold_stats"]["cosmos_docs_written"],
-            "metrics": result["training_output"]["metrics"],
-        }
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Pipeline failed: {exc}") from exc
+    run_id = datetime.now(timezone.utc).strftime("upload_%Y%m%d_%H%M%S")
+    uploaded = upload_files_to_blob(file_items, _get_blob(), run_id, cfg)
+    return {"status": "queued", "run_id": run_id, "blobs": uploaded}
 
 
 @app.post("/api/pipeline/run-sample")
 def run_sample_pipeline(dataset: str = Query("raw", pattern="^(raw|dirty)$")) -> dict[str, Any]:
-    """Run the full MLOps pipeline on pre-packaged sample Excel workbooks."""
+    """Queue the packaged sample workbook through the independent pipeline workers."""
     filename = "store_sales_raw.xlsx" if dataset == "raw" else "store_sales_dirty_demo.xlsx"
     target = SAMPLE_EXCEL_DIR / filename
     if not target.exists():
         raise HTTPException(status_code=404, detail=f"Sample Excel file not found: {target}")
-    result = run_mlops_pipeline_from_paths([target], config=cfg, use_reference_fallback=True)
-    return {
-        "status": result["status"],
-        "run_id": result["run_id"],
-        "dataset": filename,
-        "duration_seconds": result["duration_seconds"],
-        "cleaning_report": result["cleaning_report"],
-        "metrics": result["training_output"]["metrics"],
-        "bronze_docs": result["bronze_stats"]["cosmos_docs_written"],
-        "silver_docs": result["silver_stats"]["cosmos_docs_written"],
-        "gold_docs": result["gold_stats"]["cosmos_docs_written"],
-    }
+    from datetime import datetime, timezone
+    from src.ingestion import upload_files_to_blob
+
+    run_id = datetime.now(timezone.utc).strftime("sample_%Y%m%d_%H%M%S")
+    uploaded = upload_files_to_blob([(filename, target.read_bytes())], _get_blob(), run_id, cfg)
+    return {"status": "queued", "run_id": run_id, "dataset": filename, "blobs": uploaded}
 
 
 @app.get("/api/blob/files")
@@ -461,13 +428,34 @@ def predict_single(req: PredictRequest) -> dict[str, Any]:
     X_pred = pd.DataFrame([[row_features.get(fn, 0.0) for fn in feature_names]], columns=feature_names)
     pred_sales = float(np.clip(np.expm1(model.predict(X_pred))[0], 0.0, None))
 
-    return {
+    result = {
         "date": dt.strftime("%Y-%m-%d"),
         "store_nbr": req.store_nbr,
         "family": fam_u,
         "predicted_sales": round(pred_sales, 2),
         "model_run_id": bundle.get("run_id"),
     }
+    # Append prediction events to Gold without resetting the analytics layer.
+    try:
+        event_time = datetime.now(timezone.utc).isoformat()
+        _get_cosmos().upsert_documents(
+            cfg.gold_container,
+            [{
+                "id": f"prediction_{event_time}_{req.store_nbr}_{abs(hash(fam_u))}",
+                "docType": "prediction",
+                "layer": "gold",
+                "partitionKey": "prediction",
+                "created_at": event_time,
+                **result,
+            }],
+            max_workers=1,
+        )
+        result["gold_written"] = True
+    except Exception as exc:
+        # Keep inference available if the analytics sink is temporarily unavailable.
+        result["gold_written"] = False
+        result["gold_write_error"] = str(exc)
+    return result
 
 
 @app.post("/api/submission/evaluate")
