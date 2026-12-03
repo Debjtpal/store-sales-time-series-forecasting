@@ -13,6 +13,9 @@ import pandas as pd
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from prometheus_client import make_asgi_app
+
+from src.monitoring import LAYER_AVAILABLE, LAYER_ESTIMATED_BYTES, configure_container_metrics
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -62,6 +65,8 @@ app.add_middleware(
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+configure_container_metrics("api")
+app.mount("/metrics", make_asgi_app(), name="prometheus-metrics")
 
 
 class PredictRequest(BaseModel):
@@ -234,6 +239,37 @@ def download_removed_data_csv():
 @app.get("/api/eda/summary")
 def get_eda_summary() -> dict[str, Any]:
     return _get_gold_doc("eda_summary")
+
+
+@app.get("/api/monitoring/layers")
+def monitoring_layer_usage() -> dict[str, Any]:
+    """Refresh layer counts and sampled serialized-size estimates for monitoring."""
+    cosmos = _get_cosmos()
+    containers = {
+        "bronze": cfg.bronze_container,
+        "silver": cfg.silver_container,
+        "gold": cfg.gold_container,
+    }
+    layers: dict[str, Any] = {}
+    for label, container in containers.items():
+        try:
+            count = cosmos.count_layer(container)
+            sample = cosmos.query_layer(container, "SELECT * FROM c", limit=min(100, max(count, 1)))
+            sample_bytes = sum(len(json.dumps(doc, ensure_ascii=False, default=str).encode("utf-8")) for doc in sample)
+            average = sample_bytes / len(sample) if sample else 0.0
+            estimate = round(average * count)
+            LAYER_ESTIMATED_BYTES.labels(label).set(estimate)
+            LAYER_AVAILABLE.labels(label).set(1)
+            layers[label] = {
+                "container": container, "document_count": count,
+                "sample_documents": len(sample), "estimated_document_bytes": estimate,
+                "estimated_document_mib": round(estimate / (1024 * 1024), 3),
+                "available": True,
+            }
+        except Exception as exc:
+            LAYER_AVAILABLE.labels(label).set(0)
+            layers[label] = {"container": container, "available": False, "error": str(exc)}
+    return {"database": cfg.cosmos_database, "generated_at": datetime.now(timezone.utc).isoformat(), "layers": layers}
 
 
 @app.get("/api/cosmos/layers")

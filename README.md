@@ -6,28 +6,36 @@ A local forecasting pipeline for the Store Sales dataset. It uses Azurite for Bl
 
 ```mermaid
 flowchart TD
-    A[CSV or Excel upload] --> B[Azurite raw-uploads]
-    B --> C[Read and normalize sales and auxiliary tables]
-    C --> D[Clean and validate rows]
-    D --> E[Removed-data report]
-    E --> R[Azurite eda-reports and Cosmos gold_layer]
-    D --> F[EDA and correlation screening]
-    F --> G[Bronze cleaned sales rows]
-    F --> H[Silver daily store-family features]
-    G --> I[Azurite bronze-clean and Cosmos bronze_layer]
-    H --> J[Azurite silver-aggregated and Cosmos silver_layer]
-    H --> K[Chronological 70/20/10 split]
-    K --> L[Validation tuning and PCA comparison]
-    L --> M[Holdout evaluation and recursive forecast]
-    M --> N[Model and forecast artifacts]
-    M --> O[Gold metrics, EDA, and business insights]
-    N --> P[FastAPI and Forecast Dashboard]
-    O --> P
-    Q[Submission CSV and test.csv] --> P
-    P --> S[Predicted submission and business insights]
+    A[Upload train, stores, oil, holidays, and transactions CSVs] --> B[FastAPI creates run ID and uploads files]
+    B --> C[Azurite raw-uploads / run ID]
+    C --> D[_READY.json confirms complete upload]
+    D --> E[Bronze worker reads and normalizes source tables]
+    E --> F[Cleaning, validation, EDA, and correlation screening]
+    F --> G[Full cleaned rows in bronze-clean Blob]
+    F --> H[Curated documents in Cosmos bronze_layer]
+    F --> I[eda-reports context and Bronze completion status]
+    I --> J[Silver worker reads Bronze data and context]
+    G --> J
+    J --> K[Daily store-family features and causal lags]
+    K --> L[Silver Blob and Cosmos silver_layer]
+    K --> M[Chronological split, tuning, PCA comparison, and XGBoost training]
+    M --> N[Gold metrics, forecasts, and insights in Cosmos gold_layer]
+    M --> O[Versioned model and forecast artifacts in model-artifacts Blob]
+    O --> P[active_model.json updated]
+    P --> Q[FastAPI forecasting API and static dashboard]
+    R[API and worker cgroup metrics] --> S[Prometheus scrapes every 15 seconds]
+    S --> T[Grafana container CPU and memory panels]
+    U[API queries Bronze, Silver, Gold counts and sampled size estimates] --> S
+    S --> V[Grafana layer usage panels]
+    U --> W[Static dashboard monitoring tab]
+    W --> T
+    X[Prometheus and Grafana links] --> W
 ```
 
-`train.csv.sales` is the target at `(date, store_nbr, family)` grain. The pipeline joins promotions, store metadata, daily WTI oil prices, store/date transactions, and holidays. Holiday flags preserve national, regional, and local scope. Silver adds causal sales lags and rolling statistics. The model uses chronological training, validation, and holdout windows; hyperparameter and PCA selection is based on validation RMSLE.
+`train.csv.sales` is the target at `(date, store_nbr, family)` grain; `id` is not a model feature. The pipeline joins promotions, store metadata, daily WTI oil prices, store/date transactions, and holidays. Holiday flags preserve national, regional, and local scope. Silver adds causal sales lags and rolling statistics. The model uses chronological training, validation, and holdout windows; hyperparameter and PCA selection is based on validation RMSLE.
+
+Bronze, Silver, and Gold are Cosmos data layers, not Docker containers. The complete cleaned Bronze dataset is stored in Blob; Cosmos keeps a capped browsing/index subset. Grafana reports CPU and memory for the API and the two workers. It reports separate Cosmos document counts, sampled size estimates, write rates, operation rates, and availability for each medallion layer. Estimated sizes are not Cosmos billed storage.
+
 
 ## Source Data
 
@@ -40,49 +48,49 @@ The pipeline also accepts `.xlsx`, `.xls`, and `.csv` uploads through the dashbo
 
 ## Quick Start (Windows PowerShell)
 
-Prerequisites: Docker Desktop and Python 3.10 or later. Open a PowerShell terminal in the repository root.
+Prerequisites: Docker Desktop running Linux containers. Open PowerShell in the repository root.
 
-1. Start Azurite and the Cosmos DB Emulator:
-
-   ```powershell
-   docker compose up -d
-   ```
-
-2. Create a virtual environment and install dependencies:
+1. Set a Grafana administrator password and start all seven services (FastAPI, Bronze worker, Silver worker, Azurite, Cosmos Emulator, Prometheus, and Grafana):
 
    ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   python -m pip install -r requirements.txt
+   $env:GRAFANA_ADMIN_PASSWORD = "choose-a-local-password"
+   docker compose up --build -d
+   docker compose ps
    ```
 
-3. (Optional) Generate sample Excel workbooks from the local source CSVs:
+   Keep using the same PowerShell session so Compose can read `GRAFANA_ADMIN_PASSWORD`. In a new terminal, set it again before running Compose commands. The username is `admin`. Grafana’s user database persists in the `grafana_data` volume; changing the environment variable later does not reset an existing Grafana account. To reset the existing account, run `docker compose exec grafana grafana cli admin reset-admin-password "$env:GRAFANA_ADMIN_PASSWORD"`.
+
+2. Provide the five source CSVs under `store-sales-time-series-forecasting/training/`: `train.csv`, `stores.csv`, `oil.csv`, `holidays_events.csv`, and `transactions.csv`. CSVs are ignored by Git.
+
+3. Open <http://localhost:8000>, select all five CSV files together, and choose **Upload to Blob & Run Pipeline**. The API uploads the batch under a run ID to Azurite and writes `_READY.json` after all files arrive. The workers then process it asynchronously: Bronze cleans and publishes the data; Silver builds features, trains the model, and publishes Gold metrics and artifacts. The upload response includes the run ID.
+
+4. Watch the workers and check API health:
 
    ```powershell
-   python scripts/prepare_sample_excel.py
+   docker compose logs -f bronze-worker silver-worker
+   Invoke-RestMethod http://localhost:8000/api/health
    ```
 
-4. (Optional) Run the end-to-end pipeline from a sample workbook:
+   Stop following logs with `Ctrl+C`; this leaves containers running. Run `docker compose ps` to check service state.
 
-   ```powershell
-   python scripts/run_pipeline.py --file data/sample_excel/store_sales_raw.xlsx
-   ```
+5. Open the dashboards and explorers:
 
-   The pipeline can also be started from the dashboard after the API is running.
+   - MLOps upload and forecasting dashboard: <http://localhost:8000>
+   - Grafana Medallion Operations: <http://localhost:3000/d/medallion-ops/medallion-pipeline-operations> (user `admin`, password set in step 1)
+   - Prometheus and scrape targets: <http://localhost:9090> and <http://localhost:9090/targets>
+   - API health and metrics: <http://localhost:8000/api/health> and <http://localhost:8000/metrics>
+   - Per-layer usage inventory: <http://localhost:8000/api/monitoring/layers>
+   - Cosmos Data Explorer: <http://localhost:1234>; Azurite Blob endpoint: <http://127.0.0.1:10000>
 
-5. Start FastAPI and the dashboard:
+Prometheus scrapes the API and both workers every 15 seconds. The static dashboard refreshes Bronze/Silver/Gold layer counts and estimated sampled sizes every 30 seconds. Grafana dashboard definitions are provisioned from `monitoring/grafana/dashboards/medallion-operations.json`.
 
-   ```powershell
-   python -m uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
-   ```
+Stop the stack while keeping its named data volumes:
 
-   - Dashboard: <http://localhost:8000>
-   - Swagger API docs: <http://localhost:8000/docs>
-   - API and storage health: <http://localhost:8000/api/health>
-   - Cosmos Data Explorer: <http://localhost:1234>
-   - Azurite Blob endpoint: <http://127.0.0.1:10000>
+```powershell
+docker compose down
+```
 
-Stop the Azure containers with `docker compose down`.
+Add `-v` only when you intentionally want to remove persisted emulator, Prometheus, Grafana, and worker state.
 
 ## Key API Endpoints
 
@@ -93,6 +101,8 @@ Stop the Azure containers with `docker compose down`.
 - `GET /api/reports/removed-data` and `GET /api/reports/removed-data/csv` — Cleaning report
 - `GET /api/eda/summary` — EDA and correlation analysis
 - `GET /api/cosmos/layers` and `GET /api/cosmos/{layer}` — Inspect medallion data
+- `GET /api/monitoring/layers` — Refresh Bronze/Silver/Gold document counts and sampled size estimates
+- `GET /metrics` — Prometheus metrics for API and medallion operations
 - `GET /api/model/metrics` — Split metrics and feature importance
 - `GET /api/forecast` and `POST /api/forecast/predict` — Forecasts and single-point predictions
 - `POST /api/submission/evaluate` — Score a submission file

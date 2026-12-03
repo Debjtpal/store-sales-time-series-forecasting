@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Iterable
 
 from azure.core.exceptions import ResourceExistsError
 from azure.cosmos import CosmosClient, PartitionKey
+
+from src.monitoring import (
+    LAYER_BYTES_WRITTEN, LAYER_DOCUMENTS, LAYER_DOCUMENTS_WRITTEN,
+    LAYER_OPERATION_SECONDS, LAYER_OPERATIONS, layer_label,
+)
 from azure.storage.blob import BlobServiceClient
 
 from src.config import PipelineConfig, get_config
@@ -144,18 +150,25 @@ class CosmosMedallionClient:
         docs = list(documents)
         if not docs:
             return 0
+        label = layer_label(container_name, self.config)
+        started = time.perf_counter()
         workers = max_workers or self.config.cosmos_write_workers
         if workers <= 1 or len(docs) <= 10:
             for doc in docs:
                 container.upsert_item(doc)
-            return len(docs)
-
-        written = 0
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(container.upsert_item, doc) for doc in docs]
-            for fut in as_completed(futures):
-                fut.result()
-                written += 1
+            written = len(docs)
+        else:
+            written = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(container.upsert_item, doc) for doc in docs]
+                for fut in as_completed(futures):
+                    fut.result()
+                    written += 1
+        elapsed = time.perf_counter() - started
+        LAYER_OPERATIONS.labels(label, "upsert").inc()
+        LAYER_DOCUMENTS_WRITTEN.labels(label).inc(written)
+        LAYER_BYTES_WRITTEN.labels(label).inc(sum(len(json.dumps(doc, ensure_ascii=False, default=str).encode("utf-8")) for doc in docs))
+        LAYER_OPERATION_SECONDS.labels(label, "upsert").observe(elapsed)
         return written
 
     def query_layer(
@@ -165,6 +178,8 @@ class CosmosMedallionClient:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         container = self.get_container(container_name)
+        label = layer_label(container_name, self.config)
+        started = time.perf_counter()
         q_norm = query.strip()
         if q_norm.upper().startswith("SELECT *") and "TOP " not in q_norm.upper():
             q_norm = f"SELECT TOP {int(limit)} " + q_norm[len("SELECT "):]
@@ -178,17 +193,25 @@ class CosmosMedallionClient:
             items.append(item)
             if len(items) >= limit:
                 break
+        LAYER_OPERATIONS.labels(label, "query").inc()
+        LAYER_OPERATION_SECONDS.labels(label, "query").observe(time.perf_counter() - started)
         return items
 
     def count_layer(self, container_name: str) -> int:
         container = self.get_container(container_name)
+        label = layer_label(container_name, self.config)
+        started = time.perf_counter()
         res = list(
             container.query_items(
                 query="SELECT VALUE COUNT(1) FROM c",
                 enable_cross_partition_query=True,
             )
         )
-        return int(res[0]) if res else 0
+        count = int(res[0]) if res else 0
+        LAYER_OPERATIONS.labels(label, "count").inc()
+        LAYER_DOCUMENTS.labels(label).set(count)
+        LAYER_OPERATION_SECONDS.labels(label, "count").observe(time.perf_counter() - started)
+        return count
 
     def get_layer_overview(self) -> dict[str, Any]:
         self.ensure_schema()

@@ -6,10 +6,20 @@ import json
 import io
 import logging
 import os
+import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
+
+# Support both `python scripts/worker.py` and module/Compose launches.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import pandas as pd
+from azure.core.exceptions import ResourceNotFoundError
+from prometheus_client import start_http_server
+from src.monitoring import configure_container_metrics
 
 from src.azure_clients import BlobStorageManager, CosmosMedallionClient
 from src.cleaning import clean_dataset
@@ -31,6 +41,10 @@ blob = BlobStorageManager(cfg)
 cosmos = CosmosMedallionClient(cfg)
 STAGE = os.getenv("WORKER_STAGE", "bronze")
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
+METRICS_PORT = int(os.getenv("PROMETHEUS_PORT", "9100"))
+configure_container_metrics(f"{STAGE}-worker")
+start_http_server(METRICS_PORT, addr="0.0.0.0")
+log.info("Prometheus worker metrics listening on :%s", METRICS_PORT)
 
 
 def _status(run_id: str, stage: str, state: str, **details: object) -> None:
@@ -73,7 +87,7 @@ def process_bronze(run_id: str) -> None:
             "source_blob_paths": bundle.blob_paths,
             "bronze_stats": bronze_stats,
         })
-        _status(run_id, "bronze", "completed", rows=bronze_stats["bronze_blob_rows"])
+        _status(run_id, "bronze", "completed", rows=bronze_stats["total_clean_rows"])
         log.info("Bronze completed for %s", run_id)
     except Exception as exc:
         log.exception("Bronze failed for %s", run_id)
@@ -82,7 +96,11 @@ def process_bronze(run_id: str) -> None:
 
 def process_silver(run_id: str) -> None:
     try:
-        bronze_status = _read_json(cfg.reports_blob_container, f"{run_id}/bronze_status.json")
+        try:
+            bronze_status = _read_json(cfg.reports_blob_container, f"{run_id}/bronze_status.json")
+        except ResourceNotFoundError:
+            # Bronze has not published its completion marker yet; this is a normal poll wait.
+            return
         if bronze_status.get("state") != "completed":
             return
         try:
@@ -147,7 +165,11 @@ def main() -> None:
         for run_id in _runs_from_raw():
             try:
                 if STAGE == "bronze":
-                    status = _read_json(cfg.reports_blob_container, f"{run_id}/bronze_status.json")
+                    try:
+                        status = _read_json(cfg.reports_blob_container, f"{run_id}/bronze_status.json")
+                    except ResourceNotFoundError:
+                        # A ready raw run has no Bronze status until its first attempt.
+                        status = {}
                     if status.get("state") == "completed":
                         continue
                 if STAGE == "bronze":
