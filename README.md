@@ -46,6 +46,10 @@ CSV files are intentionally excluded from Git by the global `*.csv` ignore rule.
 
 The pipeline also accepts `.xlsx`, `.xls`, and `.csv` uploads through the dashboard. Generated workbooks, uploads, model files, reports, and pipeline artifacts are local runtime data and are ignored by Git.
 
+## Upload Idempotency
+
+The upload API calculates a SHA-256 checksum and byte size for each file, stores them with the raw Blob metadata, and fingerprints the full batch to derive a stable run ID. Re-uploading the same batch returns the existing run ID without creating a second pipeline run. When a changed batch includes unchanged files, their existing raw blobs are referenced from the new `_READY.json` manifest instead of uploading their contents again. The workers read source blob paths from that manifest. For legacy raw uploads without checksums, the API calculates a checksum once and backfills the Blob metadata before deciding whether the batch is a duplicate.
+
 ## Quick Start (Windows PowerShell)
 
 Prerequisites: Docker Desktop running Linux containers. Open PowerShell in the repository root.

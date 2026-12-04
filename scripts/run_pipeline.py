@@ -27,6 +27,14 @@ def main() -> None:
         raise FileNotFoundError(f"Input file not found: {path}")
 
     result = run_mlops_pipeline_from_paths([path])
+    if result.get("duplicate"):
+        print(json.dumps({
+            "status": result["status"],
+            "duplicate": True,
+            "run_id": result["run_id"],
+            "message": "This input was already queued; no duplicate pipeline run was started.",
+        }, indent=2))
+        return
     summary = {
         "run_id": result["run_id"],
         "duration_seconds": result["duration_seconds"],

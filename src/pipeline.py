@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -16,7 +15,12 @@ from src.azure_clients import BlobStorageManager, CosmosMedallionClient
 from src.cleaning import clean_dataset
 from src.config import ARTIFACTS_DIR, PipelineConfig, get_config
 from src.eda import run_intensive_eda
-from src.ingestion import load_bundle_from_blob, upload_files_to_blob
+from src.ingestion import (
+    find_duplicate_batch_run,
+    load_bundle_from_blob,
+    upload_batch_fingerprint,
+    upload_files_to_blob,
+)
 from src.medallion import (
     build_silver_features,
     publish_bronze_layer,
@@ -35,10 +39,20 @@ def run_mlops_pipeline_from_files(
 ) -> dict[str, Any]:
     """Run full pipeline starting from raw Excel/CSV bytes uploaded from device."""
     cfg = config or get_config()
+    file_items = list(file_items)
     t0 = time.perf_counter()
-    run_id = datetime.now(timezone.utc).strftime("run_%Y%m%d_%H%M%S")
-
     blob = BlobStorageManager(cfg)
+    duplicate_run = find_duplicate_batch_run(file_items, blob, cfg)
+    if duplicate_run:
+        return {
+            "status": "already_queued",
+            "duplicate": True,
+            "run_id": duplicate_run,
+            "duration_seconds": 0.0,
+        }
+
+    batch_sha256 = upload_batch_fingerprint(file_items)
+    run_id = f"run_{batch_sha256[:20]}"
     cosmos = CosmosMedallionClient(cfg)
     blob.ensure_containers()
     cosmos.ensure_schema()

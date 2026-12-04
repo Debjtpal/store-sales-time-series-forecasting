@@ -65,10 +65,8 @@ def _runs_from_raw() -> list[str]:
 
 
 def process_bronze(run_id: str) -> None:
-    source_names = [
-        item["name"] for item in blob.list_blobs(cfg.raw_blob_container)
-        if item["name"].startswith(f"{run_id}/") and not item["name"].endswith("/_READY.json")
-    ]
+    ready_manifest = _read_json(cfg.raw_blob_container, f"{run_id}/_READY.json")
+    source_names = ready_manifest.get("files", [])
     if not source_names:
         return
     try:

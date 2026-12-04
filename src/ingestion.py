@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -71,6 +73,115 @@ def _classify_sheet(sheet_name: str, df: pd.DataFrame) -> str:
     return "sales"
 
 
+def _file_identities(
+    file_items: Iterable[tuple[str, bytes]],
+) -> list[tuple[str, bytes, str, int]]:
+    identities = []
+    seen_names: dict[str, str] = {}
+    for filename, content in file_items:
+        safe_name = Path(filename).name
+        if not safe_name or safe_name in {".", ".."}:
+            raise ValueError("Every upload must have a valid filename.")
+        digest = hashlib.sha256(content).hexdigest()
+        normalized_name = safe_name.casefold()
+        previous = seen_names.get(normalized_name)
+        if previous is not None and previous != digest:
+            raise ValueError(f"Upload contains different file contents with the same name '{safe_name}'.")
+        if previous is None:
+            identities.append((safe_name, content, digest, len(content)))
+            seen_names[normalized_name] = digest
+    return identities
+
+
+def upload_batch_fingerprint(file_items: Iterable[tuple[str, bytes]]) -> str:
+    identities = _file_identities(file_items)
+    signature = sorted((name.casefold(), digest) for name, _, digest, _ in identities)
+    packed = json.dumps(signature, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(packed).hexdigest()
+
+
+def _resolve_existing_files(
+    identities: list[tuple[str, bytes, str, int]],
+    blob_manager: BlobStorageManager,
+    cfg: PipelineConfig,
+) -> tuple[list[dict], dict[str, str | None]]:
+    entries = blob_manager.list_blobs(cfg.raw_blob_container)
+    resolved: dict[str, str | None] = {}
+    for filename, _, digest, size in identities:
+        match = None
+        for entry in entries:
+            metadata = entry.get("metadata") or {}
+            if not metadata.get("original_filename"):
+                continue
+            if str(metadata["original_filename"]).casefold() != filename.casefold():
+                continue
+            if int(entry.get("size_bytes") or 0) != size:
+                continue
+            stored_digest = metadata.get("sha256")
+            if not stored_digest:
+                # Backfill metadata for raw blobs uploaded before fingerprinting existed.
+                existing_bytes = blob_manager.download_bytes(cfg.raw_blob_container, entry["name"])
+                stored_digest = hashlib.sha256(existing_bytes).hexdigest()
+                refreshed = {str(k): str(v) for k, v in metadata.items()}
+                refreshed.update({"sha256": stored_digest, "size_bytes": str(size)})
+                blob_manager.set_blob_metadata(cfg.raw_blob_container, entry["name"], refreshed)
+                metadata.update(refreshed)
+            if stored_digest == digest:
+                match = entry["name"]
+                break
+        resolved[filename.casefold()] = match
+    return entries, resolved
+
+
+def find_duplicate_batch_run(
+    file_items: Iterable[tuple[str, bytes]],
+    blob_manager: BlobStorageManager,
+    config: PipelineConfig | None = None,
+) -> str | None:
+    """Return the prior run for an identical batch, using Blob metadata and legacy manifests."""
+    cfg = config or get_config()
+    identities = _file_identities(file_items)
+    fingerprint = upload_batch_fingerprint((name, content) for name, content, _, _ in identities)
+    entries, resolved = _resolve_existing_files(identities, blob_manager, cfg)
+
+    marker_entries = [e for e in entries if e["name"].endswith("/_READY.json")]
+    for marker in marker_entries:
+        metadata = marker.get("metadata") or {}
+        if metadata.get("batch_sha256") == fingerprint:
+            return marker["name"].rsplit("/", 1)[0]
+
+    if not identities or any(resolved.get(name.casefold()) is None for name, _, _, _ in identities):
+        return None
+
+    expected = sorted((name.casefold(), digest) for name, _, digest, _ in identities)
+    for marker in marker_entries:
+        try:
+            manifest = json.loads(blob_manager.download_bytes(cfg.raw_blob_container, marker["name"]))
+        except Exception:
+            continue
+        files = manifest.get("files", [])
+        actual = []
+        for blob_name in files:
+            file_entry = next((e for e in entries if e["name"] == blob_name), None)
+            if file_entry is None:
+                actual = []
+                break
+            metadata = file_entry.get("metadata") or {}
+            original_name = metadata.get("original_filename", Path(blob_name).name)
+            digest = metadata.get("sha256")
+            if not digest:
+                actual = []
+                break
+            actual.append((str(original_name).casefold(), digest))
+        if sorted(actual) == expected:
+            run_id = marker["name"].rsplit("/", 1)[0]
+            marker_metadata = {str(k): str(v) for k, v in (marker.get("metadata") or {}).items()}
+            marker_metadata.update({"batch_sha256": fingerprint, "run_id": run_id})
+            blob_manager.set_blob_metadata(cfg.raw_blob_container, marker["name"], marker_metadata)
+            return run_id
+    return None
+
+
 def upload_files_to_blob(
     file_items: Iterable[tuple[str, bytes]],
     blob_manager: BlobStorageManager,
@@ -78,30 +189,40 @@ def upload_files_to_blob(
     config: PipelineConfig | None = None,
 ) -> list[str]:
     cfg = config or get_config()
+    identities = _file_identities(file_items)
+    batch_sha256 = upload_batch_fingerprint((name, content) for name, content, _, _ in identities)
+    entries, resolved = _resolve_existing_files(identities, blob_manager, cfg)
     uploaded: list[str] = []
     now_iso = datetime.now(timezone.utc).isoformat()
-    for filename, raw_bytes in file_items:
-        safe_name = Path(filename).name
-        blob_name = f"{run_id}/{safe_name}"
-        blob_manager.upload_bytes(
-            container_name=cfg.raw_blob_container,
-            blob_name=blob_name,
-            data=raw_bytes,
-            metadata={
-                "run_id": run_id,
-                "original_filename": safe_name,
-                "uploaded_at": now_iso,
-            },
-        )
+    for filename, raw_bytes, digest, size in identities:
+        blob_name = resolved.get(filename.casefold())
+        if blob_name is None:
+            blob_name = f"{run_id}/{filename}"
+            blob_manager.upload_bytes(
+                container_name=cfg.raw_blob_container,
+                blob_name=blob_name,
+                data=raw_bytes,
+                metadata={
+                    "run_id": run_id,
+                    "original_filename": filename,
+                    "uploaded_at": now_iso,
+                    "sha256": digest,
+                    "size_bytes": str(size),
+                },
+            )
+            logger.info("Uploaded raw file to Blob Storage: %s/%s", cfg.raw_blob_container, blob_name)
+        else:
+            logger.info("Reusing matching raw blob %s/%s", cfg.raw_blob_container, blob_name)
         uploaded.append(blob_name)
-        logger.info("Uploaded raw file to Blob Storage: %s/%s", cfg.raw_blob_container, blob_name)
-    # Workers only claim a run after this marker exists, preventing them from
-    # reading a partially uploaded multi-file dataset.
-    blob_manager.upload_json(
-        cfg.raw_blob_container,
-        f"{run_id}/_READY.json",
-        {"run_id": run_id, "files": uploaded},
-    )
+
+    marker_name = f"{run_id}/_READY.json"
+    if not blob_manager.blob_exists(cfg.raw_blob_container, marker_name):
+        blob_manager.upload_json(
+            cfg.raw_blob_container,
+            marker_name,
+            {"run_id": run_id, "files": uploaded, "batch_sha256": batch_sha256},
+            metadata={"run_id": run_id, "batch_sha256": batch_sha256},
+        )
     return uploaded
 
 

@@ -24,7 +24,6 @@ from src.config import (
     ARTIFACTS_DIR,
     SAMPLE_EXCEL_DIR,
     STATIC_DIR,
-    UPLOADS_DIR,
     get_config,
 )
 from src.submission_scorer import score_sample_submission
@@ -177,7 +176,6 @@ async def upload_excel_and_run(
         raise HTTPException(status_code=400, detail="No files provided.")
 
     file_items: list[tuple[str, bytes]] = []
-    saved_paths: list[str] = []
     for f in files:
         filename = Path(f.filename or "upload.xlsx").name
         ext = Path(filename).suffix.lower()
@@ -189,16 +187,32 @@ async def upload_excel_and_run(
         content = await f.read()
         if not content:
             raise HTTPException(status_code=400, detail=f"Uploaded file '{filename}' is empty.")
-        dest = UPLOADS_DIR / filename
-        dest.write_bytes(content)
-        saved_paths.append(str(dest))
         file_items.append((filename, content))
 
-    from src.ingestion import upload_files_to_blob
+    from src.ingestion import (
+        find_duplicate_batch_run,
+        upload_batch_fingerprint,
+        upload_files_to_blob,
+    )
 
-    run_id = datetime.now(timezone.utc).strftime("upload_%Y%m%d_%H%M%S")
-    uploaded = upload_files_to_blob(file_items, _get_blob(), run_id, cfg)
-    return {"status": "queued", "run_id": run_id, "blobs": uploaded}
+    blob = _get_blob()
+    try:
+        duplicate_run = find_duplicate_batch_run(file_items, blob, cfg)
+        batch_sha256 = upload_batch_fingerprint(file_items)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if duplicate_run:
+        return {
+            "status": "already_queued",
+            "duplicate": True,
+            "run_id": duplicate_run,
+            "blobs": [],
+            "message": "This exact file batch was already uploaded; the existing pipeline run was reused.",
+        }
+
+    run_id = f"upload_{batch_sha256[:20]}"
+    uploaded = upload_files_to_blob(file_items, blob, run_id, cfg)
+    return {"status": "queued", "duplicate": False, "run_id": run_id, "blobs": uploaded}
 
 
 @app.post("/api/pipeline/run-sample")
@@ -209,11 +223,21 @@ def run_sample_pipeline(dataset: str = Query("raw", pattern="^(raw|dirty)$")) ->
     if not target.exists():
         raise HTTPException(status_code=404, detail=f"Sample Excel file not found: {target}")
     from datetime import datetime, timezone
-    from src.ingestion import upload_files_to_blob
+    from src.ingestion import (
+        find_duplicate_batch_run,
+        upload_batch_fingerprint,
+        upload_files_to_blob,
+    )
 
-    run_id = datetime.now(timezone.utc).strftime("sample_%Y%m%d_%H%M%S")
-    uploaded = upload_files_to_blob([(filename, target.read_bytes())], _get_blob(), run_id, cfg)
-    return {"status": "queued", "run_id": run_id, "dataset": filename, "blobs": uploaded}
+    file_items = [(filename, target.read_bytes())]
+    blob = _get_blob()
+    duplicate_run = find_duplicate_batch_run(file_items, blob, cfg)
+    if duplicate_run:
+        return {"status": "already_queued", "duplicate": True, "run_id": duplicate_run, "dataset": filename, "blobs": []}
+    batch_sha256 = upload_batch_fingerprint(file_items)
+    run_id = f"sample_{batch_sha256[:20]}"
+    uploaded = upload_files_to_blob(file_items, blob, run_id, cfg)
+    return {"status": "queued", "duplicate": False, "run_id": run_id, "dataset": filename, "blobs": uploaded}
 
 
 @app.get("/api/blob/files")

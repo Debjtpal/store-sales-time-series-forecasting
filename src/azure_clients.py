@@ -59,9 +59,25 @@ class BlobStorageManager:
         blob_client.upload_blob(data, overwrite=overwrite, metadata=metadata or {})
         return f"{container_name}/{blob_name}"
 
-    def upload_json(self, container_name: str, blob_name: str, payload: Any) -> str:
+    def upload_json(
+        self,
+        container_name: str,
+        blob_name: str,
+        payload: Any,
+        metadata: dict[str, str] | None = None,
+    ) -> str:
         raw = json.dumps(payload, default=str, indent=2).encode("utf-8")
-        return self.upload_bytes(container_name, blob_name, raw)
+        return self.upload_bytes(container_name, blob_name, raw, metadata=metadata)
+
+    def blob_exists(self, container_name: str, blob_name: str) -> bool:
+        blob_client = self.client.get_blob_client(container=container_name, blob=blob_name)
+        return blob_client.exists()
+
+    def set_blob_metadata(
+        self, container_name: str, blob_name: str, metadata: dict[str, str]
+    ) -> None:
+        blob_client = self.client.get_blob_client(container=container_name, blob=blob_name)
+        blob_client.set_blob_metadata(metadata)
 
     def download_bytes(self, container_name: str, blob_name: str) -> bytes:
         blob_client = self.client.get_blob_client(container=container_name, blob=blob_name)

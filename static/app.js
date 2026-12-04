@@ -102,7 +102,9 @@ async function runSample(dataset) {
 
     if (!res.ok) throw new Error(data.detail || "Pipeline failed");
 
-    statusEl.textContent = `Completed ${data.run_id} in ${data.duration_seconds}s!`;
+    statusEl.textContent = data.duplicate
+      ? `Duplicate upload detected. Existing run ${data.run_id} was reused.`
+      : `Queued pipeline run ${data.run_id}. The workers are processing it.`;
 
     await refreshAll();
 
@@ -136,7 +138,9 @@ btnUploadRun.addEventListener("click", async () => {
 
     if (!res.ok) throw new Error(data.detail || "Upload failed");
 
-    statusEl.textContent = `Completed ${data.run_id} in ${data.duration_seconds}s!`;
+    statusEl.textContent = data.duplicate
+      ? `Duplicate upload detected. Existing run ${data.run_id} was reused.`
+      : `Queued pipeline run ${data.run_id}. The workers are processing it.`;
 
     await refreshAll();
 
