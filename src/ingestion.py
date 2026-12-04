@@ -73,6 +73,16 @@ def _classify_sheet(sheet_name: str, df: pd.DataFrame) -> str:
     return "sales"
 
 
+
+def count_source_rows(filename: str, content: bytes) -> int | None:
+    """Count data lines for ordinary CSV inputs without parsing/transforming the data."""
+    if Path(filename).suffix.lower() != ".csv" or not content:
+        return None
+    line_count = content.count(b"\n")
+    if not content.endswith(b"\n"):
+        line_count += 1
+    return max(0, line_count - 1)
+
 def _file_identities(
     file_items: Iterable[tuple[str, bytes]],
 ) -> list[tuple[str, bytes, str, int]]:
@@ -123,7 +133,11 @@ def _resolve_existing_files(
                 existing_bytes = blob_manager.download_bytes(cfg.raw_blob_container, entry["name"])
                 stored_digest = hashlib.sha256(existing_bytes).hexdigest()
                 refreshed = {str(k): str(v) for k, v in metadata.items()}
-                refreshed.update({"sha256": stored_digest, "size_bytes": str(size)})
+                refreshed.update({
+                    "sha256": stored_digest,
+                    "size_bytes": str(size),
+                    "row_count": str(count_source_rows(filename, existing_bytes) or 0),
+                })
                 blob_manager.set_blob_metadata(cfg.raw_blob_container, entry["name"], refreshed)
                 metadata.update(refreshed)
             if stored_digest == digest:
@@ -208,6 +222,7 @@ def upload_files_to_blob(
                     "uploaded_at": now_iso,
                     "sha256": digest,
                     "size_bytes": str(size),
+                    "row_count": str(count_source_rows(filename, raw_bytes) or 0),
                 },
             )
             logger.info("Uploaded raw file to Blob Storage: %s/%s", cfg.raw_blob_container, blob_name)
@@ -244,6 +259,7 @@ def load_bundle_from_blob(
     run_id: str,
     config: PipelineConfig | None = None,
     use_reference_fallback: bool = True,
+    source_container: str | None = None,
 ) -> RawDatasetBundle:
     """Download raw Excel/CSV blobs from Azure Blob Storage and assemble typed DataFrames."""
     cfg = config or get_config()
@@ -254,9 +270,10 @@ def load_bundle_from_blob(
     holidays_parts: list[pd.DataFrame] = []
     tx_parts: list[pd.DataFrame] = []
 
+    input_container = source_container or cfg.raw_blob_container
     for blob_name in blob_names:
-        raw_bytes = blob_manager.download_bytes(cfg.raw_blob_container, blob_name)
-        bundle.blob_paths.append(f"{cfg.raw_blob_container}/{blob_name}")
+        raw_bytes = blob_manager.download_bytes(input_container, blob_name)
+        bundle.blob_paths.append(f"{input_container}/{blob_name}")
         bundle.source_files.append(Path(blob_name).name)
         sheets = _read_excel_or_csv_bytes(blob_name, raw_bytes)
         for sheet_name, df in sheets.items():

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -65,6 +67,124 @@ def _curate_representative_subset(df: pd.DataFrame, max_docs: int) -> pd.DataFra
     )
     return sampled.sort_values(["date", "store_nbr", "family"]).reset_index(drop=True)
 
+
+
+def publish_raw_bronze_layer(
+    run_id: str,
+    raw_blob_names: list[str],
+    cosmos: CosmosMedallionClient,
+    blob: BlobStorageManager,
+    config: PipelineConfig | None = None,
+) -> dict[str, Any]:
+    """Copy unmodified uploaded objects into Bronze and publish a raw-source manifest."""
+    cfg = config or get_config()
+    raw_entries = {
+        item["name"]: item for item in blob.list_blobs(cfg.raw_blob_container)
+    }
+    bronze_files: list[str] = []
+    file_records: list[dict[str, Any]] = []
+    for raw_name in raw_blob_names:
+        raw_entry = raw_entries.get(raw_name, {})
+        metadata = {str(k): str(v) for k, v in (raw_entry.get("metadata") or {}).items()}
+        filename = metadata.get("original_filename", Path(raw_name).name)
+        content = None
+        digest = metadata.get("sha256")
+        if not digest:
+            content = blob.download_bytes(cfg.raw_blob_container, raw_name)
+            digest = hashlib.sha256(content).hexdigest()
+        bronze_name = f"objects/{digest}/{filename}"
+        if not blob.blob_exists(cfg.bronze_blob_container, bronze_name):
+            if content is None:
+                content = blob.download_bytes(cfg.raw_blob_container, raw_name)
+            blob.upload_bytes(
+                cfg.bronze_blob_container,
+                bronze_name,
+                content,
+                metadata={
+                    "run_id": run_id,
+                    "source_blob": raw_name,
+                    "original_filename": filename,
+                    "sha256": digest,
+                    "size_bytes": str(len(content)),
+                },
+            )
+        row_count_value = metadata.get("row_count")
+        if row_count_value is None:
+            if content is None:
+                content = blob.download_bytes(cfg.raw_blob_container, raw_name)
+            row_count_value = "0"
+            if Path(filename).suffix.lower() == ".csv" and content:
+                lines = content.count(b"\n") + (0 if content.endswith(b"\n") else 1)
+                row_count_value = str(max(0, lines - 1))
+            metadata["row_count"] = row_count_value
+            metadata.setdefault("sha256", digest)
+            metadata.setdefault("size_bytes", str(len(content)))
+            metadata.setdefault("original_filename", filename)
+            blob.set_blob_metadata(cfg.raw_blob_container, raw_name, metadata)
+        row_count = int(row_count_value or 0)
+        bronze_files.append(bronze_name)
+        file_records.append({
+            "id": _safe_cosmos_id(f"bronze_raw_{run_id}_{filename}"),
+            "partitionKey": "_RAW_FILES",
+            "docType": "raw_source_file",
+            "layer": "bronze",
+            "run_id": run_id,
+            "source_file": filename,
+            "source_blob": f"{cfg.raw_blob_container}/{raw_name}",
+            "bronze_blob": f"{cfg.bronze_blob_container}/{bronze_name}",
+            "sha256": digest,
+            "size_bytes": int(raw_entry.get("size_bytes") or metadata.get("size_bytes", 0)),
+            "raw_rows": row_count,
+        })
+
+    manifest = {
+        "run_id": run_id,
+        "files": bronze_files,
+        "source_files": [r["source_file"] for r in file_records],
+        "rows_by_file": {r["source_file"]: r["raw_rows"] for r in file_records},
+        "raw_rows": sum(r["raw_rows"] for r in file_records),
+        "sales_rows": next((r["raw_rows"] for r in file_records if r["source_file"].casefold() == "train.csv"), 0),
+        "bytes_copied": sum(r["size_bytes"] for r in file_records),
+    }
+    blob.upload_json(cfg.bronze_blob_container, f"{run_id}/_BRONZE_MANIFEST.json", manifest)
+    docs = _sanitize_for_cosmos(file_records)
+    cosmos.upsert_documents(cfg.bronze_container, docs)
+    return {**manifest, "cosmos_docs_written": len(docs)}
+
+
+def publish_silver_cleaned_layer(
+    cleaned_df: pd.DataFrame,
+    run_id: str,
+    cleaning_report: dict[str, Any],
+    cosmos: CosmosMedallionClient,
+    blob: BlobStorageManager,
+    config: PipelineConfig | None = None,
+    reset_container: bool = False,
+) -> dict[str, Any]:
+    """Persist the cleaned row-grain data in Silver before feature aggregation."""
+    cfg = config or get_config()
+    csv_bytes = cleaned_df.to_csv(index=False).encode("utf-8")
+    blob.upload_bytes(cfg.silver_blob_container, f"{run_id}/silver_cleaned.csv", csv_bytes)
+    if reset_container:
+        cosmos.reset_container(cfg.silver_container)
+    manifest = {
+        "id": _safe_cosmos_id(f"silver_cleaned_manifest_{run_id}"),
+        "partitionKey": "_CLEANED",
+        "docType": "silver_cleaned_manifest",
+        "layer": "silver_cleaned_manifest",
+        "run_id": run_id,
+        "cleaned_rows": int(len(cleaned_df)),
+        "raw_rows": int(cleaning_report.get("raw_rows", 0)),
+        "removed_rows": int(cleaning_report.get("total_removed_rows", 0)),
+        "cleaned_blob": f"{cfg.silver_blob_container}/{run_id}/silver_cleaned.csv",
+    }
+    written = cosmos.upsert_documents(cfg.silver_container, [manifest])
+    return {
+        "cleaned_rows": int(len(cleaned_df)),
+        "removed_rows": int(cleaning_report.get("total_removed_rows", 0)),
+        "silver_cleaned_blob": manifest["cleaned_blob"],
+        "cosmos_docs_written": written,
+    }
 
 def publish_bronze_layer(
     eda: EDAResult,
@@ -252,15 +372,17 @@ def publish_silver_layer(
     blob: BlobStorageManager,
     config: PipelineConfig | None = None,
     reset_container: bool = True,
+    write_local_artifact: bool = True,
 ) -> dict[str, Any]:
     """Save aggregated Silver layer to Blob Storage and Cosmos DB silver_layer."""
     cfg = config or get_config()
 
     silver_csv_bytes = silver_df.to_csv(index=False).encode("utf-8")
     blob.upload_bytes(cfg.silver_blob_container, f"{run_id}/silver_aggregated.csv", silver_csv_bytes)
-    silver_df.to_csv(ARTIFACTS_DIR / "silver_aggregated.csv", index=False)
+    if write_local_artifact:
+        silver_df.to_csv(ARTIFACTS_DIR / "silver_aggregated.csv", index=False)
 
-    curated = _curate_representative_subset(silver_df, cfg.cosmos_silver_max_docs)
+    curated = _curate_representative_subset(silver_df, max(1, cfg.cosmos_silver_max_docs // 2))
     curated["date_str"] = pd.to_datetime(curated["date"]).dt.strftime("%Y-%m-%d")
     curated["id"] = curated.apply(
         lambda r: _safe_cosmos_id(f"silver_{r['date_str']}_{int(r['store_nbr'])}_{r['family']}"),

@@ -60,7 +60,7 @@
 
           <h2>1. Ingest Raw Excel from Device &rarr; Azure Blob Storage</h2>
 
-          <p class="muted">Upload <code>.xlsx</code>, <code>.xls</code>, or <code>.csv</code> sheets. Raw files land in Azurite Blob Storage, undergo intensive cleaning &amp; EDA, then populate Bronze, Silver &amp; Gold in Cosmos DB.</p>
+            <p class="muted">Upload <code>.xlsx</code>, <code>.xls</code>, or <code>.csv</code> files. Original bytes are copied into Bronze, cleaned and enriched data moves to Silver, and model metrics and forecasts are published to Gold.</p>
 
           <div id="dropzone" class="dropzone">
 
@@ -588,9 +588,20 @@
 
         <div id="monitoring-status" class="status-text">Waiting for the first metrics refresh…</div>
 
+        <div class="card performance-card">
+          <div class="panel-header">
+            <div><h3>Pipeline Performance</h3><p class="muted">Upload latency and resource use; five-run statistics use the latest uploaded batch.</p></div>
+            <button id="btn-find-average" class="btn btn-primary">Find Average (5 Runs)</button>
+          </div>
+          <div id="upload-performance-summary" class="json-box">Upload a dataset to see endpoint timing, CPU, and input rows.</div>
+          <div id="benchmark-status" class="status-text">No five-run benchmark started.</div>
+          <div id="benchmark-summary" class="three-col"></div>
+          <div class="table-wrap"><table id="benchmark-runs"><thead><tr><th>Run</th><th>State</th><th>Duration (ms)</th><th>CPU time (ms)</th><th>CPU utilization</th><th>Rows processed</th></tr></thead><tbody></tbody></table></div>
+        </div>
+
         <div id="layer-usage-cards" class="three-col"></div>
 
-        <div class="muted">Bronze, Silver, and Gold are Cosmos DB data layers. CPU and memory charts in Grafana cover the API and the two pipeline worker containers.</div>
+        <div class="muted">Bronze stores raw source files, Silver stores cleaned rows and engineered features, and Gold stores model outputs. CPU and memory charts in Grafana cover the API and both workers.</div>
 
       </div>
 

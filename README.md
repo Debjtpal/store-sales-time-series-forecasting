@@ -9,19 +9,18 @@ flowchart TD
     A[Upload train, stores, oil, holidays, and transactions CSVs] --> B[FastAPI creates run ID and uploads files]
     B --> C[Azurite raw-uploads / run ID]
     C --> D[_READY.json confirms complete upload]
-    D --> E[Bronze worker reads and normalizes source tables]
-    E --> F[Cleaning, validation, EDA, and correlation screening]
-    F --> G[Full cleaned rows in bronze-clean Blob]
-    F --> H[Curated documents in Cosmos bronze_layer]
-    F --> I[eda-reports context and Bronze completion status]
-    I --> J[Silver worker reads Bronze data and context]
-    G --> J
-    J --> K[Daily store-family features and causal lags]
-    K --> L[Silver Blob and Cosmos silver_layer]
-    K --> M[Chronological split, tuning, PCA comparison, and XGBoost training]
+    D --> E[Bronze worker copies original files byte-for-byte]
+    E --> F[bronze-raw content-addressed files and raw manifest]
+    F --> G[Cosmos bronze_layer raw file metadata]
+    F --> H[Silver worker loads original Bronze files]
+    H --> I[Cleaning, validation, EDA, correlation screening]
+    I --> J[Cleaned row data in silver-aggregated Blob and silver_layer manifest]
+    I --> K[Daily store-family features and causal lags]
+    K --> L[Silver feature Blob and Cosmos silver_layer]
+    L --> M[Chronological split, tuning, PCA comparison, and XGBoost training]
     M --> N[Gold metrics, forecasts, and insights in Cosmos gold_layer]
     M --> O[Versioned model and forecast artifacts in model-artifacts Blob]
-    O --> P[active_model.json updated]
+    O --> P[active_model.json updated for normal runs]
     P --> Q[FastAPI forecasting API and static dashboard]
     R[API and worker cgroup metrics] --> S[Prometheus scrapes every 15 seconds]
     S --> T[Grafana container CPU and memory panels]
@@ -34,7 +33,7 @@ flowchart TD
 
 `train.csv.sales` is the target at `(date, store_nbr, family)` grain; `id` is not a model feature. The pipeline joins promotions, store metadata, daily WTI oil prices, store/date transactions, and holidays. Holiday flags preserve national, regional, and local scope. Silver adds causal sales lags and rolling statistics. The model uses chronological training, validation, and holdout windows; hyperparameter and PCA selection is based on validation RMSLE.
 
-Bronze, Silver, and Gold are Cosmos data layers, not Docker containers. The complete cleaned Bronze dataset is stored in Blob; Cosmos keeps a capped browsing/index subset. Grafana reports CPU and memory for the API and the two workers. It reports separate Cosmos document counts, sampled size estimates, write rates, operation rates, and availability for each medallion layer. Estimated sizes are not Cosmos billed storage.
+Bronze, Silver, and Gold are Cosmos data layers, not Docker containers. Bronze stores the original uploaded file bytes and a raw-file manifest; Silver stores cleaned row-grain data and engineered features; Gold stores training metrics, forecasts, insights, and benchmark summaries. Grafana reports CPU and memory for the API and workers, per-layer usage, and upload/stage latency and CPU metrics. Estimated layer sizes are not Cosmos billed storage.
 
 
 ## Source Data
@@ -66,9 +65,11 @@ Prerequisites: Docker Desktop running Linux containers. Open PowerShell in the r
 
 2. Provide the five source CSVs under `store-sales-time-series-forecasting/training/`: `train.csv`, `stores.csv`, `oil.csv`, `holidays_events.csv`, and `transactions.csv`. CSVs are ignored by Git.
 
-3. Open <http://localhost:8000>, select all five CSV files together, and choose **Upload to Blob & Run Pipeline**. The API uploads the batch under a run ID to Azurite and writes `_READY.json` after all files arrive. The workers then process it asynchronously: Bronze cleans and publishes the data; Silver builds features, trains the model, and publishes Gold metrics and artifacts. The upload response includes the run ID.
+3. Open <http://localhost:8000>, select all five CSV files together, and choose **Upload to Blob & Run Pipeline**. The API uploads the batch under a run ID to Azurite and writes `_READY.json` after all files arrive. Bronze copies the original bytes unchanged and records file hashes/row counts. Silver reads those Bronze objects, cleans and enriches the data, stores cleaned rows and features, then trains the model. Gold receives metrics, forecasts, and business insights. The upload response includes endpoint latency, computation time, CPU time/utilization, bytes, and input-row counts.
 
-4. Watch the workers and check API health:
+4. In the dashboard’s **Prometheus & Grafana Monitoring** tab, select **Find Average (5 Runs)** to queue five executions against the latest uploaded batch. The dashboard reports each run’s state and p50/p95/p99 for total pipeline duration, CPU time/utilization, and rows processed. Completed benchmark statistics are written to `eda-reports/<benchmark_id>/benchmark_results.json` and Cosmos `gold_layer`.
+
+5. Watch the workers and check API health:
 
    ```powershell
    docker compose logs -f bronze-worker silver-worker
@@ -77,7 +78,7 @@ Prerequisites: Docker Desktop running Linux containers. Open PowerShell in the r
 
    Stop following logs with `Ctrl+C`; this leaves containers running. Run `docker compose ps` to check service state.
 
-5. Open the dashboards and explorers:
+6. Open the dashboards and explorers:
 
    - MLOps upload and forecasting dashboard: <http://localhost:8000>
    - Grafana Medallion Operations: <http://localhost:3000/d/medallion-ops/medallion-pipeline-operations> (user `admin`, password set in step 1)
@@ -87,6 +88,8 @@ Prerequisites: Docker Desktop running Linux containers. Open PowerShell in the r
    - Cosmos Data Explorer: <http://localhost:1234>; Azurite Blob endpoint: <http://127.0.0.1:10000>
 
 Prometheus scrapes the API and both workers every 15 seconds. The static dashboard refreshes Bronze/Silver/Gold layer counts and estimated sampled sizes every 30 seconds. Grafana dashboard definitions are provisioned from `monitoring/grafana/dashboards/medallion-operations.json`.
+
+Upload latency is measured at the FastAPI upload handler in milliseconds. Computation time excludes reading the uploaded request files; CPU time uses process CPU clock, and CPU utilization is `CPU ms / wall-clock ms × 100`. Pipeline stage telemetry includes Bronze copy, Silver cleaning, Silver feature generation, training, and Gold publishing. Percentiles are computed from the five completed benchmark runs; CSV row counts exclude the header row.
 
 Stop the stack while keeping its named data volumes:
 
@@ -100,6 +103,7 @@ Add `-v` only when you intentionally want to remove persisted emulator, Promethe
 
 - `GET /api/health` — API, Azurite, and Cosmos connectivity
 - `POST /api/upload` — Upload Excel/CSV files and run the pipeline
+- `POST /api/pipeline/benchmark` and `GET /api/pipeline/benchmark/{benchmark_id}` — Run five pipeline repetitions and retrieve p50/p95/p99 statistics
 - `POST /api/pipeline/run-sample?dataset=raw|dirty` — Run a bundled sample workbook
 - `GET /api/blob/files` — List files in Azurite containers
 - `GET /api/reports/removed-data` and `GET /api/reports/removed-data/csv` — Cleaning report

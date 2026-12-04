@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import pickle
+import re
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,7 +18,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from prometheus_client import make_asgi_app
 
-from src.monitoring import LAYER_AVAILABLE, LAYER_ESTIMATED_BYTES, configure_container_metrics
+from src.monitoring import (
+    LAYER_AVAILABLE, LAYER_ESTIMATED_BYTES, configure_container_metrics,
+    record_upload_metrics,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -31,6 +37,16 @@ from src.submission_scorer import score_sample_submission
 cfg = get_config()
 _cosmos_singleton: CosmosMedallionClient | None = None
 _blob_singleton: BlobStorageManager | None = None
+_UPLOAD_LATENCY_SAMPLES: list[float] = []
+
+
+def _attach_upload_percentiles(metrics: dict[str, Any]) -> None:
+    _UPLOAD_LATENCY_SAMPLES.append(float(metrics.get("latency_ms", 0)))
+    del _UPLOAD_LATENCY_SAMPLES[:-500]
+    metrics["latency_percentiles_ms"] = {
+        f"p{pct}": round(float(np.percentile(_UPLOAD_LATENCY_SAMPLES, pct)), 2)
+        for pct in (50, 95, 99)
+    }
 
 
 def _get_cosmos() -> CosmosMedallionClient:
@@ -49,8 +65,8 @@ def _get_blob() -> BlobStorageManager:
 app = FastAPI(
     title="Store Sales Medallion MLOps API",
     description=(
-        "End-to-end local MLOps Pipeline: Raw Excel -> Azure Blob Storage (Azurite) -> "
-        "Intensive Cleaning & EDA -> Bronze/Silver/Gold (Azure Cosmos DB) -> XGBoost (70/20/10) -> Forecast"
+        "End-to-end local MLOps Pipeline: Raw files -> Bronze Blob -> Silver cleaning/EDA/features "
+        "-> XGBoost -> Gold metrics and forecasts, with upload and stage performance telemetry"
     ),
     version="1.0.0",
 )
@@ -175,6 +191,9 @@ async def upload_excel_and_run(
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
 
+    request_started = time.perf_counter()
+    cpu_started = time.process_time()
+    body_read_started = time.perf_counter()
     file_items: list[tuple[str, bytes]] = []
     for f in files:
         filename = Path(f.filename or "upload.xlsx").name
@@ -188,8 +207,10 @@ async def upload_excel_and_run(
         if not content:
             raise HTTPException(status_code=400, detail=f"Uploaded file '{filename}' is empty.")
         file_items.append((filename, content))
+    body_read_ms = (time.perf_counter() - body_read_started) * 1000
 
     from src.ingestion import (
+        count_source_rows,
         find_duplicate_batch_run,
         upload_batch_fingerprint,
         upload_files_to_blob,
@@ -201,18 +222,162 @@ async def upload_excel_and_run(
         batch_sha256 = upload_batch_fingerprint(file_items)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    upload_metrics = {
+        "latency_ms": round((time.perf_counter() - request_started) * 1000, 2),
+        "computation_time_ms": 0.0,
+        "cpu_time_ms": 0.0,
+        "cpu_utilization_pct": 0.0,
+        "bytes_received": sum(len(content) for _, content in file_items),
+        "input_rows_by_file": {name: count_source_rows(name, content) or 0 for name, content in file_items},
+    }
+    upload_metrics["input_rows_total"] = sum(upload_metrics["input_rows_by_file"].values())
     if duplicate_run:
+        upload_metrics["computation_time_ms"] = round(max(0.0, upload_metrics["latency_ms"] - body_read_ms), 2)
+        upload_metrics["cpu_time_ms"] = round((time.process_time() - cpu_started) * 1000, 2)
+        upload_metrics["cpu_utilization_pct"] = round(upload_metrics["cpu_time_ms"] / max(upload_metrics["latency_ms"], 0.001) * 100, 2)
+        _attach_upload_percentiles(upload_metrics)
+        record_upload_metrics(upload_metrics)
         return {
             "status": "already_queued",
             "duplicate": True,
             "run_id": duplicate_run,
             "blobs": [],
             "message": "This exact file batch was already uploaded; the existing pipeline run was reused.",
+            "upload_metrics": upload_metrics,
         }
 
     run_id = f"upload_{batch_sha256[:20]}"
     uploaded = upload_files_to_blob(file_items, blob, run_id, cfg)
-    return {"status": "queued", "duplicate": False, "run_id": run_id, "blobs": uploaded}
+    upload_metrics["latency_ms"] = round((time.perf_counter() - request_started) * 1000, 2)
+    upload_metrics["computation_time_ms"] = round(max(0.0, upload_metrics["latency_ms"] - body_read_ms), 2)
+    upload_metrics["cpu_time_ms"] = round((time.process_time() - cpu_started) * 1000, 2)
+    upload_metrics["cpu_utilization_pct"] = round(upload_metrics["cpu_time_ms"] / max(upload_metrics["latency_ms"], 0.001) * 100, 2)
+    _attach_upload_percentiles(upload_metrics)
+    record_upload_metrics(upload_metrics)
+    blob.upload_json(cfg.reports_blob_container, f"{run_id}/upload_metrics.json", upload_metrics)
+    return {"status": "queued", "duplicate": False, "run_id": run_id, "blobs": uploaded, "upload_metrics": upload_metrics}
+
+
+def _percentiles(values: list[float]) -> dict[str, float | None]:
+    if not values:
+        return {"p50": None, "p95": None, "p99": None}
+    return {f"p{pct}": round(float(np.percentile(values, pct)), 2) for pct in (50, 95, 99)}
+
+
+@app.post("/api/pipeline/benchmark")
+def start_five_run_benchmark() -> dict[str, Any]:
+    """Queue five full pipeline executions using the latest uploaded raw batch."""
+    blob = _get_blob()
+    raw_runs = sorted(
+        (item for item in blob.list_blobs(cfg.raw_blob_container) if item["name"].endswith("/_READY.json")),
+        key=lambda item: item.get("last_modified") or "",
+        reverse=True,
+    )
+    source_manifest = None
+    source_run_id = None
+    for entry in raw_runs:
+        candidate_id = entry["name"].split("/", 1)[0]
+        if candidate_id.startswith("bench_"):
+            continue
+        try:
+            candidate = json.loads(blob.download_bytes(cfg.raw_blob_container, entry["name"]).decode("utf-8"))
+            if candidate.get("files"):
+                source_manifest, source_run_id = candidate, candidate_id
+                break
+        except Exception:
+            continue
+    if not source_manifest:
+        raise HTTPException(status_code=409, detail="Upload a dataset before running the five-run benchmark.")
+
+    benchmark_id = f"bench_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+    run_ids = []
+    for iteration in range(1, 6):
+        run_id = f"{benchmark_id}_run_{iteration}"
+        marker = {
+            "run_id": run_id, "files": source_manifest["files"],
+            "source_run_id": source_run_id, "benchmark_id": benchmark_id,
+            "benchmark_iteration": iteration, "benchmark": True,
+        }
+        blob.upload_json(cfg.raw_blob_container, f"{run_id}/_READY.json", marker,
+                         metadata={"benchmark_id": benchmark_id, "benchmark_iteration": str(iteration)})
+        run_ids.append(run_id)
+    blob.upload_json(cfg.reports_blob_container, f"{benchmark_id}/benchmark.json", {
+        "benchmark_id": benchmark_id, "source_run_id": source_run_id,
+        "run_ids": run_ids, "iterations": 5, "state": "queued",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"benchmark_id": benchmark_id, "source_run_id": source_run_id, "run_ids": run_ids, "iterations": 5, "state": "queued"}
+
+
+@app.get("/api/pipeline/benchmark/{benchmark_id}")
+def get_five_run_benchmark(benchmark_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"bench_[A-Za-z0-9_]+", benchmark_id):
+        raise HTTPException(status_code=400, detail="Invalid benchmark ID.")
+    blob = _get_blob()
+    try:
+        benchmark = json.loads(blob.download_bytes(cfg.reports_blob_container, f"{benchmark_id}/benchmark.json").decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Benchmark not found.") from exc
+    runs = []
+    for run_id in benchmark["run_ids"]:
+        item: dict[str, Any] = {"run_id": run_id, "state": "queued"}
+        try:
+            item["bronze"] = json.loads(blob.download_bytes(cfg.reports_blob_container, f"{run_id}/bronze_status.json").decode("utf-8"))
+            item["state"] = "bronze" if item["bronze"].get("state") == "completed" else item["bronze"].get("state", "queued")
+        except Exception:
+            pass
+        try:
+            item["silver"] = json.loads(blob.download_bytes(cfg.reports_blob_container, f"{run_id}/silver_status.json").decode("utf-8"))
+            item["state"] = item["silver"].get("state", item["state"])
+        except Exception:
+            pass
+        item["performance"] = {}
+        if item.get("bronze", {}).get("performance") and item.get("silver", {}).get("performance"):
+            bronze_perf, silver_perf = item["bronze"]["performance"], item["silver"]["performance"]
+            duration = float(bronze_perf.get("duration_ms", 0)) + float(silver_perf.get("duration_ms", 0))
+            cpu = float(bronze_perf.get("cpu_time_ms", 0)) + float(silver_perf.get("cpu_time_ms", 0))
+            item["performance"] = {
+                "duration_ms": round(duration, 2), "cpu_time_ms": round(cpu, 2),
+                "cpu_utilization_pct": round(cpu / duration * 100, 2) if duration else 0,
+                "rows_processed": int(item["silver"].get("rows_processed", 0)),
+                "cleaned_rows": int(item["silver"].get("cleaned_rows", 0)),
+                "silver_rows": int(item["silver"].get("silver_rows", 0)),
+                "stage_metrics": item["silver"].get("stage_metrics", {}),
+            }
+        runs.append(item)
+    states = [r["state"] for r in runs]
+    terminal = len(runs) == 5 and all(s in {"completed", "failed"} for s in states)
+    state = ("failed" if any(s == "failed" for s in states) else "completed") if terminal else "running"
+    summary: dict[str, Any] = {"benchmark_id": benchmark_id, "source_run_id": benchmark["source_run_id"], "state": state, "iterations": 5, "runs": runs}
+    finished = [r["performance"] for r in runs if r.get("performance")]
+    if finished:
+        summary["statistics"] = {
+            "duration_ms": _percentiles([x["duration_ms"] for x in finished]),
+            "cpu_time_ms": _percentiles([x["cpu_time_ms"] for x in finished]),
+            "cpu_utilization_pct": _percentiles([x["cpu_utilization_pct"] for x in finished]),
+            "rows_processed": _percentiles([x["rows_processed"] for x in finished]),
+            "averages": {
+                "duration_ms": round(float(np.mean([x["duration_ms"] for x in finished])), 2),
+                "cpu_time_ms": round(float(np.mean([x["cpu_time_ms"] for x in finished])), 2),
+                "cpu_utilization_pct": round(float(np.mean([x["cpu_utilization_pct"] for x in finished])), 2),
+                "rows_processed": round(float(np.mean([x["rows_processed"] for x in finished])), 2),
+            },
+            "completed_runs": len(finished),
+        }
+    blob.upload_json(cfg.reports_blob_container, f"{benchmark_id}/benchmark_results.json", summary)
+    if state == "completed":
+        try:
+            cosmos = _get_cosmos()
+            cosmos.ensure_schema()
+            cosmos.upsert_documents(cfg.gold_container, [{
+                "id": benchmark_id, "docType": "pipeline_benchmark", "layer": "gold",
+                "partitionKey": "pipeline_benchmark", **summary,
+            }])
+            summary["gold_persisted"] = True
+        except Exception as exc:
+            summary["gold_persisted"] = False
+            summary["gold_persist_error"] = str(exc)
+    return summary
 
 
 @app.post("/api/pipeline/run-sample")

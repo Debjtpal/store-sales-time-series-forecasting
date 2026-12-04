@@ -15,15 +15,12 @@ This project implements a local, end-to-end **Medallion Architecture MLOps pipel
 [Azurite Blob Storage: raw-uploads]
         │
         ▼
-[Intensive Cleaning & Removed Data Report] ──► [Blob: eda-reports] & [Cosmos: gold_layer]
+[Raw file bytes copied unchanged] ─────────────► [Bronze: Blob bronze-raw + Cosmos manifest]
         │
         ▼
-[Intensive EDA & Correlation Screening] ───────► [Cosmos: gold_layer]
-        │
-        ├─► [Bronze Layer] (Curated clean rows) ──► [Blob: bronze-clean] & [Cosmos: bronze_layer]
-        │
-        ├─► [Silver Layer] (Daily lags/rolling) ──► [Blob: silver-aggregated] & [Cosmos: silver_layer]
-        │
+[Silver: cleaning, removed-data report, EDA, correlation screening]
+        ├─► [Cleaned row data] ─────────────────► [Blob silver-aggregated + Cosmos silver_layer]
+        ├─► [Daily lags/rolling features] ──────► [Blob silver-aggregated + Cosmos silver_layer]
         ▼
 [XGBoost Training (70/20/10 Chronological Split)]
         │
@@ -41,7 +38,7 @@ This project implements a local, end-to-end **Medallion Architecture MLOps pipel
 | Service | Container / Process | Endpoint / URL | Purpose |
 | :--- | :--- | :--- | :--- |
 | **FastAPI & Dashboard** | `uvicorn src.api:app` | `http://localhost:8000` (`http://localhost:8000/docs`) | REST API, Swagger UI, and interactive Forecasting & Business Insights Dashboard |
-| **Azurite Blob Storage** | `mlops-azurite` (`docker-compose.yml`) | `http://127.0.0.1:10000` | Containers: `raw-uploads`, `bronze-clean`, `silver-aggregated`, `eda-reports`, `model-artifacts` |
+| **Azurite Blob Storage** | `mlops-azurite` (`docker-compose.yml`) | `http://127.0.0.1:10000` | Containers: `raw-uploads`, `bronze-raw`, `silver-aggregated`, `eda-reports`, `model-artifacts` |
 | **Azure Cosmos DB Emulator** | `mlops-cosmos-emulator` (`docker-compose.yml`) | SDK: `http://127.0.0.1:8081` <br> UI: `http://127.0.0.1:1234` | Database `mlops_store_sales` with containers `bronze_layer`, `silver_layer`, `gold_layer` |
 
 ### Startup & Verification Commands
@@ -71,10 +68,10 @@ pytest -v
 *   `src/ingestion.py` — Uploads raw `.xlsx` / `.xls` / `.csv` files to Azurite (`raw-uploads`), reads raw bytes back from Blob Storage, normalizes column aliases, and maps sheet roles (`sales`, `stores`, `oil`, `holidays_events`, `transactions`).
 *   `src/cleaning.py` — Intensive data hygiene: removes `exact_duplicate`, `key_duplicate` on `(date, store_nbr, family)`, `missing_required_fields`, `invalid_date`, `invalid_value`, `invalid_store_reference`, `inactive_zero_sales_series`, and `extreme_outlier` rows; interpolates `oil.dcoilwtico`; filters transferred/work-day holidays; emits Removed Data Reports (JSON + CSV).
 *   `src/eda.py` — Runs pre-Cosmos EDA (distributions, monthly trends, day-of-week seasonality, holiday lift) and Pearson/Spearman correlation screening (`min_correlation_threshold = 0.015`) to drop zero-variance or uninformative features prior to ML training.
-*   `src/medallion.py` — Persists curated Bronze records (`cosmos_bronze_max_docs = 2000` cap in Cosmos DB; full dataset in Blob `bronze-clean`), aggregates Silver daily features (`sales_lag_1/7/14/28`, `rolling_mean_7/14`, `rolling_std_7`, `promo_rolling_7`, `series_expanding_mean`), preserves oil/transactions and store-scoped holiday features, and writes Gold layer analytics.
+*   `src/medallion.py` — Copies original uploads unchanged into content-addressed Blob `bronze-raw` and stores their hashes/row counts in Cosmos Bronze; persists cleaned row-grain data and engineered Silver features in `silver-aggregated`/Cosmos Silver; publishes Gold analytics and model results.
 *   `src/trainer.py` — Performs chronological `70% Train / 20% Validation / 10% Test` split by unique date, tunes XGBoost depth/learning-rate/regularization on a bounded sample of the first 90% only, compares standardized PCA (95% explained variance) against raw features by validation RMSLE, refits the winner on the full training window with validation early stopping, persists category maps and preprocessing in `xgb_model.pkl`, computes `R²`, `RMSLE`, `RMSE`, `MAE`, `MAPE`, `WAPE`, and `Accuracy (100 - WAPE)`, and produces 14-day recursive forecasts.
 *   `src/submission_scorer.py` — Joins `sample_submission.csv` with `test.csv`, `stores.csv`, `oil.csv`, and `holidays_events.csv`; rolls forward day-by-day (`2017-08-16` to `2017-08-31`) using Silver lag/rolling state plus `(store_type, family)` and `family` fallbacks for unseen stores; detects `0.0` placeholder templates vs. labeled ground truth; outputs `predicted_submission.csv` and executive business insights.
-*   `src/pipeline.py` — Top-level orchestrator chaining ingestion → cleaning → EDA → Bronze/Silver/Gold → XGBoost training.
+*   `src/pipeline.py` — Top-level orchestrator chaining ingestion → raw Bronze copy → Silver cleaning/EDA/features → XGBoost training → Gold publishing.
 *   `src/api.py` — FastAPI application exposing all pipeline, explorer, forecasting, and submission endpoints.
 *   `static/index.html`, `static/styles.css`, `static/app.js` — Single-page MLOps dashboard with Excel upload, Forecast Explorer, Submission Testing & Business Insights, Model Metrics (70/20/10), EDA & Correlation Matrix, Removed Data Report, and Cosmos DB / Blob Explorer.
 *   `scripts/prepare_sample_excel.py` & `scripts/run_pipeline.py` — CLI helpers for sample workbook generation and batch execution.
@@ -124,7 +121,7 @@ pytest -v
 
 1. **Cosmos DB Document ID Sanitization:** Product families contain forward slashes (e.g., `BREAD/BAKERY`, `HOME AND KITCHEN I/II`). Always sanitize `/` (and other illegal Cosmos ID characters) when constructing document `id` fields before upserting to Cosmos DB.
 2. **Strict Chronological Splitting (No Data Leakage):** Never randomly shuffle time-series rows before splitting. Always split by sorted unique `date` values (`70% Train / 20% Validation / 10% Test`) and compute lag/rolling features strictly in causal temporal order.
-3. **Bronze Layer Curation:** Do not dump raw uncleaned data into `bronze_layer`. Bronze stores only records that pass `src/cleaning.py`, and Cosmos DB Bronze writes are capped (`cosmos_bronze_max_docs = 2000`) while the complete cleaned dataset resides in Azurite `bronze-clean`.
+3. **Bronze/Silver boundary:** Bronze is the raw landing layer. Copy uploaded source bytes unchanged into `bronze-raw` before parsing or cleaning; keep hashes and source metadata in its manifest/Cosmos Bronze. Cleaning, validation, EDA, correlation screening, and feature engineering belong in Silver. Persist cleaned rows and features in `silver-aggregated` and Cosmos Silver.
 4. **Submission Placeholder vs. Ground Truth Handling:** Standard `sample_submission.csv` contains all-zero (`0.0`) target placeholders for `2017-08-16` to `2017-08-31`. `src/submission_scorer.py` must preserve the distinction between unlabeled placeholder templates (reporting the 10% chronological holdout test accuracy alongside forecast analytics) and user-uploaded CSVs containing non-zero ground-truth labels (computing direct live submission accuracy).
 5. **Deterministic Category Encodings:** `src/trainer.py` saves `category_maps` inside `xgb_model.pkl`. Inference and recursive roll-forwards in `src/submission_scorer.py` must map categorical features using these exact saved mappings rather than refitting encoders.
 
@@ -154,8 +151,8 @@ Tune model choices using validation RMSLE computed on `log1p(sales)`, and leave 
 
 ## Target flow
 
-1. **Blob-to-Bronze worker** watches the configured raw input prefix, claims a run, downloads its source files, validates and cleans them, enriches the records, then writes a complete Bronze dataset and run manifest to Blob. Cosmos Bronze remains a capped browsing/index layer. A durable run status makes retries idempotent.
-2. **Bronze-to-Silver and training worker** claims completed Bronze manifests, builds causal lag/rolling features, publishes Silver, trains the model using the chronological split, and publishes versioned model artifacts plus a `model-ready` manifest. It must process one run at a time per dataset and never overwrite a model artifact still used by serving.
+1. **Raw-to-Bronze worker** watches raw `_READY.json` markers and copies original source bytes unchanged into content-addressed `bronze-raw` objects. It publishes a manifest with hashes, sizes, row counts, and Cosmos Bronze file metadata. It does no parsing or cleaning.
+2. **Bronze-to-Silver and training worker** loads the original Bronze objects, cleans and validates them, builds EDA and causal lag/rolling features, persists cleaned rows and features to Silver, trains chronologically, and publishes versioned artifacts and Gold analytics. Benchmark repetitions must not replace the active model.
 3. **Prediction API** loads the active model and matching Silver state at startup (or on a model-ready version change), validates prediction requests, predicts, and writes each request/result as an append-only Gold record. It does not train models in the request path.
 
 Azurite and Cosmos are infrastructure dependencies, not part of those three application containers. Use named volumes locally, health checks and `depends_on: condition: service_healthy`, environment-based endpoints, and a shared read-only artifact volume only for local development. In Azure, replace Azurite with Blob Storage and use managed identity; keep secrets out of images and compose files.
@@ -164,7 +161,9 @@ Azurite and Cosmos are infrastructure dependencies, not part of those three appl
 
 `docker compose up --build` starts `api`, `bronze-worker`, `silver-worker`, Azurite, and the Cosmos emulator. Uploads through the dashboard/API and the sample-data endpoint are queued in `raw-uploads/<run_id>/`; the API returns a run ID without waiting for training. The uploader writes `_READY.json` after all files have landed, so the Bronze worker does not read a partially uploaded batch.
 
-The Bronze worker writes the complete enriched frame to `bronze-clean/<run_id>/bronze_clean.csv`, compact representative documents to Cosmos Bronze, and context/status JSON to `eda-reports`. The Silver worker waits for the Bronze completion status, then writes Silver, trains the model, publishes metrics and forecast documents to Gold, stores model files in `model-artifacts/<run_id>/`, and updates `model-artifacts/active_model.json` only after the matching Silver and model artifacts are ready. Both workers poll and retry incomplete runs; status records are under `eda-reports/<run_id>/`.
+The Bronze worker copies raw objects into `bronze-raw/objects/<sha256>/<filename>`, writes a run manifest, and records file metadata in Cosmos Bronze. The Silver worker waits for Bronze completion, then loads those objects, cleans and enriches them, stores cleaned data and features in `silver-aggregated/<run_id>/`, trains, and publishes metrics/forecasts to Gold. Normal runs update `model-artifacts/active_model.json` after matching Silver/model artifacts are ready. Both workers poll and retry incomplete runs; statuses are under `eda-reports/<run_id>/`.
+
+The upload endpoint records latency, computation time, process CPU time/utilization, received bytes, and source row counts. Worker telemetry covers Bronze copy, Silver cleaning/features, training, and Gold publishing. The dashboard’s **Find Average (5 Runs)** action runs five repetitions using the latest uploaded batch, displays per-run row counts and p50/p95/p99 statistics, and stores completed results in the report Blob and Gold layer.
 
 `worker_artifacts` is shared by the Silver worker and API for the current local serving files. The versioned model and Silver data are also in Blob Storage; use an object-store version lookup or immutable per-run mounts instead of the shared volume when moving to multiple API replicas or cloud deployment. Configure credentials through deployment secrets outside this local emulator Compose file.
 

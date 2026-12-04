@@ -40,7 +40,7 @@ class PipelineConfig:
         default_factory=lambda: os.getenv("AZURE_BLOB_CONNECTION_STRING", DEFAULT_AZURITE_CONN_STR)
     )
     raw_blob_container: str = "raw-uploads"
-    bronze_blob_container: str = "bronze-clean"
+    bronze_blob_container: str = "bronze-raw"
     silver_blob_container: str = "silver-aggregated"
     reports_blob_container: str = "eda-reports"
     models_blob_container: str = "model-artifacts"

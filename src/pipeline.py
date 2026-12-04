@@ -1,7 +1,4 @@
-"""End-to-end MLOps Pipeline Orchestrator:
-Raw Excel -> Azure Blob Storage -> Intensive Cleaning + Removed Report -> Intensive EDA + Correlations
--> Bronze Layer (Cosmos DB) -> Silver Layer (Cosmos DB) -> XGBoost (70/20/10) -> Gold Layer (Cosmos DB).
-"""
+"""Orchestrate raw ingestion -> immutable Bronze -> cleaned/featured Silver -> XGBoost -> Gold."""
 
 from __future__ import annotations
 
@@ -23,8 +20,9 @@ from src.ingestion import (
 )
 from src.medallion import (
     build_silver_features,
-    publish_bronze_layer,
     publish_gold_layer,
+    publish_raw_bronze_layer,
+    publish_silver_cleaned_layer,
     publish_silver_layer,
 )
 from src.trainer import train_xgboost_pipeline
@@ -60,34 +58,41 @@ def run_mlops_pipeline_from_files(
     # 1. Raw Excel -> Azure Blob Storage
     blob_names = upload_files_to_blob(file_items, blob, run_id, cfg)
 
-    # 2. Download raw blobs from Azure Blob Storage
+    # 2. Copy unmodified uploaded files into Bronze before parsing or cleaning.
+    bronze_stats = publish_raw_bronze_layer(run_id, blob_names, cosmos, blob, cfg)
+
+    # 3. Download the raw Bronze objects for Silver-side preparation.
     bundle = load_bundle_from_blob(
-        blob_names,
+        bronze_stats["files"],
         blob,
         run_id,
         cfg,
         use_reference_fallback=use_reference_fallback,
+        source_container=cfg.bronze_blob_container,
     )
 
-    # 3. Intensive Cleaning + Removed Data Report
+    # 4. Intensive Cleaning + Removed Data Report (Silver)
     cleaned = clean_dataset(bundle, cfg)
 
-    # 4. Intensive EDA + Correlation Screening BEFORE Cosmos DB
+    # 5. Intensive EDA + Correlation Screening (Silver)
     eda = run_intensive_eda(cleaned, cfg)
+    eda.summary["run_id"] = run_id
 
-    # 5. Bronze Layer -> Cosmos DB (clean, correlation-screened data only)
-    bronze_stats = publish_bronze_layer(eda, cosmos, blob, cfg, reset_container=True)
-
-    # 6. Silver Layer -> Aggregated ML features -> Cosmos DB
-    silver_df, model_features, silver_correlations = build_silver_features(eda)
-    silver_stats = publish_silver_layer(
-        silver_df, run_id, silver_correlations, cosmos, blob, cfg, reset_container=True
+    # 6. Persist cleaned row-grain data in Silver before feature aggregation.
+    silver_cleaned_stats = publish_silver_cleaned_layer(
+        eda.enriched_df, run_id, cleaned.report, cosmos, blob, cfg, reset_container=True
     )
 
-    # 7. XGBoost Training (70/20/10 chronological split) + Forecasting
+    # 7. Silver Layer -> Aggregated ML features -> Cosmos DB
+    silver_df, model_features, silver_correlations = build_silver_features(eda)
+    silver_stats = publish_silver_layer(
+        silver_df, run_id, silver_correlations, cosmos, blob, cfg, reset_container=False
+    )
+
+    # 8. XGBoost Training (70/20/10 chronological split) + Forecasting
     training_output = train_xgboost_pipeline(silver_df, model_features, run_id, blob, cfg)
 
-    # 8. Gold Layer -> Metrics, Reports, Forecasts -> Cosmos DB
+    # 9. Gold Layer -> Metrics, Reports, Forecasts -> Cosmos DB
     gold_stats = publish_gold_layer(
         run_id=run_id,
         cleaning_report=cleaned.report,
@@ -112,6 +117,7 @@ def run_mlops_pipeline_from_files(
         "cleaning_report": cleaned.report,
         "eda_summary": eda.summary,
         "bronze_stats": bronze_stats,
+        "silver_cleaned_stats": silver_cleaned_stats,
         "silver_stats": {
             "total_silver_rows": silver_stats["total_silver_rows"],
             "cosmos_docs_written": silver_stats["cosmos_docs_written"],

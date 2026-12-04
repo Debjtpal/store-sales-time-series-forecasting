@@ -105,7 +105,6 @@ async function runSample(dataset) {
     statusEl.textContent = data.duplicate
       ? `Duplicate upload detected. Existing run ${data.run_id} was reused.`
       : `Queued pipeline run ${data.run_id}. The workers are processing it.`;
-
     await refreshAll();
 
   } catch (err) {
@@ -141,6 +140,7 @@ btnUploadRun.addEventListener("click", async () => {
     statusEl.textContent = data.duplicate
       ? `Duplicate upload detected. Existing run ${data.run_id} was reused.`
       : `Queued pipeline run ${data.run_id}. The workers are processing it.`;
+    renderUploadMetrics(data.upload_metrics);
 
     await refreshAll();
 
@@ -691,6 +691,63 @@ async function loadCosmosAndBlob() {
 }
 
 document.getElementById("btn-query-cosmos").addEventListener("click", loadCosmosAndBlob);
+
+function renderUploadMetrics(metrics) {
+  if (!metrics) return;
+  const rows = Object.entries({
+    "Endpoint latency": `${fmtNum(metrics.latency_ms)} ms`,
+    "Latency p50 / p95 / p99": `${fmtNum(metrics.latency_percentiles_ms?.p50)} / ${fmtNum(metrics.latency_percentiles_ms?.p95)} / ${fmtNum(metrics.latency_percentiles_ms?.p99)} ms`,
+    "Computation time": `${fmtNum(metrics.computation_time_ms)} ms`,
+    "CPU time": `${fmtNum(metrics.cpu_time_ms)} ms`,
+    "CPU utilization": `${fmtNum(metrics.cpu_utilization_pct)}%`,
+    "Bytes received": fmtNum(metrics.bytes_received),
+    "Input rows": fmtNum(metrics.input_rows_total),
+  });
+  document.getElementById("upload-performance-summary").innerHTML = rows
+    .map(([label, value]) => `<div class="metric-row"><span>${label}</span><strong>${value}</strong></div>`).join("");
+}
+
+function renderBenchmark(data) {
+  const summary = document.getElementById("benchmark-summary");
+  const stats = data.statistics || {};
+  const cards = [
+    ["Duration p50 / p95 / p99 (ms)", stats.duration_ms],
+    ["CPU time p50 / p95 / p99 (ms)", stats.cpu_time_ms],
+    ["CPU utilization p50 / p95 / p99 (%)", stats.cpu_utilization_pct],
+    ["Rows processed p50 / p95 / p99", stats.rows_processed],
+  ];
+  summary.innerHTML = cards.map(([label, values]) => `<div class="split-card"><h3>${label}</h3><div class="metric-row"><span>Average</span><strong>${fmtNum(stats.averages?.[label.startsWith("Duration") ? "duration_ms" : label.startsWith("CPU time") ? "cpu_time_ms" : label.startsWith("CPU utilization") ? "cpu_utilization_pct" : "rows_processed"])}</strong></div><div class="metric-row"><span>p50</span><strong>${fmtNum(values?.p50)}</strong></div><div class="metric-row"><span>p95</span><strong>${fmtNum(values?.p95)}</strong></div><div class="metric-row"><span>p99</span><strong>${fmtNum(values?.p99)}</strong></div></div>`).join("");
+  document.querySelector("#benchmark-runs tbody").innerHTML = (data.runs || []).map((run, i) => {
+    const p = run.performance || {};
+    return `<tr><td>${i + 1}</td><td>${run.state}</td><td>${fmtNum(p.duration_ms)}</td><td>${fmtNum(p.cpu_time_ms)}</td><td>${p.cpu_utilization_pct == null ? "—" : `${fmtNum(p.cpu_utilization_pct)}%`}</td><td>${fmtNum(p.rows_processed)}</td></tr>`;
+  }).join("");
+  document.getElementById("benchmark-status").textContent = `Benchmark ${data.benchmark_id}: ${data.state} · ${stats.completed_runs || 0}/5 runs measured`;
+}
+
+document.getElementById("btn-find-average").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const status = document.getElementById("benchmark-status");
+  button.disabled = true;
+  status.textContent = "Queueing five pipeline runs…";
+  try {
+    const start = await fetch("/api/pipeline/benchmark", { method: "POST" });
+    const first = await start.json();
+    if (!start.ok) throw new Error(first.detail || "Could not start benchmark");
+    status.textContent = `Benchmark ${first.benchmark_id} queued. Monitoring five runs…`;
+    let result;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      result = await apiGet(`/api/pipeline/benchmark/${first.benchmark_id}`);
+      renderBenchmark(result);
+    } while (result.state === "running");
+    if (result.state === "failed") status.textContent += " · One or more runs failed; see worker logs.";
+    else status.textContent += result.gold_persisted ? " · Results saved to Gold." : " · Results saved to the report Blob.";
+  } catch (err) {
+    status.textContent = `Benchmark error: ${err.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 async function loadMonitoring() {
 

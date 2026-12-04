@@ -37,6 +37,32 @@ LAYER_AVAILABLE = Gauge(
     ("layer",),
 )
 
+_DURATION_BUCKETS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 300000, 900000)
+UPLOAD_LATENCY_MS = Histogram("pipeline_upload_latency_ms", "End-to-end upload endpoint latency in milliseconds.", buckets=_DURATION_BUCKETS)
+UPLOAD_COMPUTATION_MS = Histogram("pipeline_upload_computation_time_ms", "Upload endpoint computation time excluding request body transfer.", buckets=_DURATION_BUCKETS)
+UPLOAD_CPU_TIME_MS = Histogram("pipeline_upload_cpu_time_ms", "Process CPU time spent handling uploads in milliseconds.", buckets=_DURATION_BUCKETS)
+UPLOAD_CPU_UTILIZATION = Histogram("pipeline_upload_cpu_utilization_percent", "Upload endpoint CPU time divided by wall time, in percent.", buckets=(0, 1, 5, 10, 20, 40, 60, 80, 100, 150, 200, 400))
+UPLOAD_BYTES = Counter("pipeline_upload_bytes_total", "Bytes received by the upload endpoint.")
+UPLOAD_INPUT_ROWS = Counter("pipeline_upload_input_rows_total", "Input CSV data rows received by upload requests.")
+STAGE_DURATION_MS = Histogram("pipeline_stage_duration_ms", "Pipeline stage wall-clock duration in milliseconds.", ("stage",), buckets=_DURATION_BUCKETS)
+STAGE_CPU_TIME_MS = Histogram("pipeline_stage_cpu_time_ms", "Pipeline stage process CPU time in milliseconds.", ("stage",), buckets=_DURATION_BUCKETS)
+STAGE_CPU_UTILIZATION = Histogram("pipeline_stage_cpu_utilization_percent", "Pipeline stage CPU time divided by wall time, in percent.", ("stage",), buckets=(0, 1, 5, 10, 20, 40, 60, 80, 100, 150, 200, 400))
+STAGE_ROWS_PROCESSED = Counter("pipeline_stage_rows_processed_total", "Rows processed by pipeline stage.", ("stage",))
+
+def record_upload_metrics(metrics: dict) -> None:
+    UPLOAD_LATENCY_MS.observe(float(metrics.get("latency_ms", 0)))
+    UPLOAD_COMPUTATION_MS.observe(float(metrics.get("computation_time_ms", 0)))
+    UPLOAD_CPU_TIME_MS.observe(float(metrics.get("cpu_time_ms", 0)))
+    UPLOAD_CPU_UTILIZATION.observe(float(metrics.get("cpu_utilization_pct", 0)))
+    UPLOAD_BYTES.inc(float(metrics.get("bytes_received", 0)))
+    UPLOAD_INPUT_ROWS.inc(float(metrics.get("input_rows_total", 0)))
+
+def record_stage_metrics(stage: str, metrics: dict) -> None:
+    STAGE_DURATION_MS.labels(stage).observe(float(metrics.get("duration_ms", 0)))
+    STAGE_CPU_TIME_MS.labels(stage).observe(float(metrics.get("cpu_time_ms", 0)))
+    STAGE_CPU_UTILIZATION.labels(stage).observe(float(metrics.get("cpu_utilization_pct", 0)))
+    STAGE_ROWS_PROCESSED.labels(stage).inc(float(metrics.get("rows_processed", 0)))
+
 def layer_label(container_name: str, config) -> str:
     return {
         config.bronze_container: "bronze",
